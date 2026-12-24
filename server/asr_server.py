@@ -521,7 +521,8 @@ def resolve(r):
             _live_state.update({"name": ch["name"], "ts": time.time()})
             r.update({"url": ch["url"], "title": ch["name"], "reply": "换到" + ch["name"]})
         else:
-            r.update({"action": "none", "reply": ""})
+            want = r.get("target") or "这个台"
+            r.update({"action": "none", "reply": "暂时看不了" + want})
         return r
     if a == "open_live":
         ch = find_channel("CCTV-1") or (load_channels() or [None])[0]
@@ -530,7 +531,7 @@ def resolve(r):
             r.update({"action": "live_channel", "url": ch["url"], "title": ch["name"],
                       "reply": "打开" + ch["name"]})
         else:
-            r.update({"action": "none", "reply": ""})
+            r.update({"action": "none", "reply": rules.reply("notfound")})
         return r
     if a == "next_channel":
         ch = next_channel()
@@ -574,7 +575,7 @@ def resolve(r):
                           "ep_total": got["ep_total"], "direct": got["direct"], "via": "llm+rule",
                           "reply": "放" + got["title"] + got["ep_label"]})
                 return r
-    r.update({"action": "none", "reply": ""})
+    r.update({"action": "none", "reply": rules.reply("notfound")})
     return r
 
 
