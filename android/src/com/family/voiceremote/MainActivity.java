@@ -81,6 +81,20 @@ public class MainActivity extends Activity {
         });
         root.addView(toggle, lp);
 
+        Button oneKey = new Button(this);
+        oneKey.setText("一键完成所有授权");
+        oneKey.setTextSize(16);
+        LinearLayout.LayoutParams klp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, (int) (56 * d));
+        klp.topMargin = (int) (10 * d);
+        oneKey.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                startOneKeyAuth();
+            }
+        });
+        root.addView(oneKey, klp);
+
         overlayBtn = new Button(this);
         overlayBtn.setText("开启对话气泡（悬浮窗权限）");
         overlayBtn.setTextSize(14);
@@ -200,6 +214,80 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * 一键授权：把四个必须的权限/设置串起来，老人只需一路点“允许”。
+     * 1) 录音 + 通知（系统弹窗）2) 悬浮窗 3) 电池优化白名单
+     */
+    private void startOneKeyAuth() {
+        save();
+        if (!hasAudio()) {
+            authChain = CHAIN_PERM;
+            ensurePermissions();
+            return;
+        }
+        nextInChain();
+    }
+
+    private static final int CHAIN_NONE = 0;
+    private static final int CHAIN_PERM = 1;
+    private static final int CHAIN_OVERLAY = 2;
+    private static final int CHAIN_BATTERY = 3;
+    private int authChain = CHAIN_NONE;
+
+    /** 依次推进授权链：上一项完成后再跳下一项，避免同时弹多个页面。 */
+    private void nextInChain() {
+        if (authChain == CHAIN_NONE) {
+            statusView.setText("授权已完成");
+            return;
+        }
+        if (authChain == CHAIN_PERM) {
+            authChain = CHAIN_OVERLAY;
+        }
+        if (authChain == CHAIN_OVERLAY) {
+            if (Build.VERSION.SDK_INT >= 23
+                    && !android.provider.Settings.canDrawOverlays(this)) {
+                authChain = CHAIN_BATTERY;
+                try {
+                    startActivity(new Intent(
+                            android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            android.net.Uri.parse("package:" + getPackageName())));
+                    statusView.setText("请允许「显示在其他应用上层」，然后返回");
+                } catch (Exception e) {
+                    statusView.setText("无法打开悬浮窗设置: " + e);
+                }
+                return;
+            }
+            authChain = CHAIN_BATTERY;
+        }
+        if (authChain == CHAIN_BATTERY) {
+            authChain = CHAIN_NONE;
+            if (Build.VERSION.SDK_INT >= 23
+                    && !isIgnoringBattery()) {
+                try {
+                    startActivity(new Intent(
+                            android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            android.net.Uri.parse("package:" + getPackageName())));
+                    statusView.setText("请允许「不受电池优化限制」，然后返回");
+                } catch (Exception e) {
+                    statusView.setText("无法打开电池优化设置: " + e);
+                }
+                return;
+            }
+            statusView.setText("授权已完成，可以开始免唤醒了");
+        }
+    }
+
+    private boolean isIgnoringBattery() {
+        try {
+            if (Build.VERSION.SDK_INT < 23) return true;
+            android.os.PowerManager pm =
+                    (android.os.PowerManager) getSystemService(POWER_SERVICE);
+            return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
     private boolean hasAudio() {
         return checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
     }
@@ -217,10 +305,33 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        if (authChain != CHAIN_NONE) {
+            ui.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    nextInChain();
+                }
+            }, 600);
+        }
+    }
+
+    @Override
     public void onRequestPermissionsResult(int code, String[] perm, int[] res) {
         super.onRequestPermissionsResult(code, perm, res);
         if (code == REQ_PERM) {
-            statusView.setText(hasAudio() ? "已授权录音，可以开始了" : "未授权录音，无法工作");
+            if (hasAudio()) {
+                statusView.setText("录音已授权，继续下一步…");
+                ui.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        nextInChain();
+                    }
+                }, 400);
+            } else {
+                statusView.setText("未授权录音，无法工作");
+            }
         }
     }
 }
