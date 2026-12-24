@@ -65,7 +65,6 @@ public class VoiceService extends Service {
     private android.os.PowerManager.WakeLock cpuLock;
     private Kws kws;
     private volatile long wakeAt = 0;
-    private int missCount = 0;
 
     static void log(String s) {
         String t = new java.text.SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(new java.util.Date());
@@ -312,27 +311,21 @@ public class VoiceService extends Service {
             if (System.currentTimeMillis() - lastFire < COOLDOWN_MS) continue;
             lastFire = System.currentTimeMillis();
 
-            // 本地唤醒门控：只有听到"小团小团"（或刚唤醒过）才上传，省流量也避免电视台词误触发
+            // 本地唤醒门控：严格只认 KWS 命中的"小团小团"，命中后 9 秒内免再喊。
+            // 不做"漏检若干次就放行"的旁路 —— 那等于退回旧方案，电视台词会漏进来。
             boolean woke = true;
             if (kwsReady && kws != null && kws.isReady()) {
                 boolean inWindow = System.currentTimeMillis() - wakeAt < WAKE_WINDOW_MS;
-                boolean hit = kws.hit(toFloats(audioData));
-                if (hit) {
+                if (inWindow) {
+                    woke = true;
+                } else if (kws.hit(toFloats(audioData))) {
                     wakeAt = System.currentTimeMillis();
-                    missCount = 0;
                     woke = true;
                     log("听到唤醒词");
-                } else if (inWindow) {
-                    woke = true;
-                } else if (missCount < 3) {
-                    // 连续漏检 3 次后放行一次，避免模型对老人方言失效时完全不响应
-                    missCount++;
-                    log("未唤醒，忽略（" + missCount + "/3）");
-                    continue;
                 } else {
-                    missCount = 0;
-                    log("兜底放行一次");
+                    woke = false;
                 }
+                if (!woke) continue;
             }
 
             STATUS = "识别中…";
