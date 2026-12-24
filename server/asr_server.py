@@ -595,7 +595,7 @@ _log_lock = threading.Lock()
 
 # 只有这些情况值得留档：没听懂、没找到、没唤醒。成功的不落盘，只计数
 BAD_ACTIONS = {"none", None}
-BAD_VIA = {"none", "empty", "no-wake"}
+BAD_VIA = {"none", "empty", "error"}   # no-wake 只计数不落盘，否则电视声会把日志刷满
 
 
 def _bump_stats(r):
@@ -630,11 +630,38 @@ def _trim(path):
         pass
 
 
+def _near_command(text, threshold=0.78):
+    """文本很像某条指令但没有唤醒词时返回 no-wake-maybe，否则返回空。"""
+    try:
+        raw = clean_text(text)
+        if len(raw) < 2 or len(raw) > 16:
+            return ""
+        upy = fuzzy_py(raw)
+        if not upy:
+            return ""
+        best = 0.0
+        for _, phrase in rules.command_phrases():
+            c = sim(upy, fuzzy_py(phrase))
+            if c > best:
+                best = c
+                if best >= threshold:
+                    return "no-wake-maybe"
+        return ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def log_turn(text, r, ctx=None, extra=None):
     """只记录需要调优的样本；成功的靠 stats.json 计数。"""
     _bump_stats(r)
     a = r.get("action")
     via = r.get("via") or ""
+    if via == "no-wake":
+        # 没唤醒也分两种：电视里的闲话 vs 老人说了指令却忘喊唤醒词。
+        # 只有后者值得留档 —— 它的特征是"文句高度接近某条指令"。
+        via = _near_command(text)
+        if not via:
+            return
     if a not in BAD_ACTIONS and via not in BAD_VIA and a != "wake_only":
         return
     try:

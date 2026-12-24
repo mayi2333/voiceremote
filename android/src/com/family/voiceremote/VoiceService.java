@@ -322,7 +322,6 @@ public class VoiceService extends Service {
         String state = fp > 0 ? tvState(fp) : "";
         long t0 = System.currentTimeMillis();
         STATUS = "识别中…";
-        Overlay.show(this, "正在听…", "");
 
         String resp;
         try {
