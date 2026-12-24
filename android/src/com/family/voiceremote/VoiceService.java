@@ -48,6 +48,7 @@ public class VoiceService extends Service {
     private static final int MAX_RECORD_MS = 6000;      // 单句上限
     private static final int PREROLL_MS = 260;          // 前置缓冲，避免吃掉首字
     private static final long COOLDOWN_MS = 900;        // 两次识别最小间隔
+    private static final long WAKE_WINDOW_MS = 9000;    // 唤醒后这段时间内不用再喊
 
     public static volatile boolean RUNNING = false;
     public static volatile String STATUS = "未启动";
@@ -62,6 +63,9 @@ public class VoiceService extends Service {
     private SharedPreferences sp;
     private volatile long lastFire = 0;
     private android.os.PowerManager.WakeLock cpuLock;
+    private Kws kws;
+    private volatile long wakeAt = 0;
+    private int missCount = 0;
 
     static void log(String s) {
         String t = new java.text.SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(new java.util.Date());
@@ -82,7 +86,9 @@ public class VoiceService extends Service {
                     String host = p.getString("server", "192.168.1.204:3070");
                     JSONObject body = new JSONObject();
                     body.put("text", text);
-                    String resp = post(host, "/intent", body.toString().getBytes("UTF-8"), "application/json");
+                    // 测试按钮是人工点击，等价于已经唤醒，固定带 X-Wake=1
+                    String resp = post(host, "/intent", body.toString().getBytes("UTF-8"),
+                            "application/json", "", true);
                     log("测试: " + text + " -> " + resp);
                     JSONObject j = new JSONObject(resp);
                     exec(app, j, p);
@@ -233,8 +239,10 @@ public class VoiceService extends Service {
             STATUS = "麦克风不可用";
             return;
         }
-        STATUS = "监听中（免唤醒）";
-        log("开始监听");
+        kws = new Kws();
+        boolean kwsReady = kws.init(this);
+        STATUS = kwsReady ? "监听中（喊小团小团）" : "监听中（免唤醒）";
+        log(kwsReady ? "本地唤醒已启用" : "本地唤醒不可用，由服务端判断");
 
         short[] buf = new short[bufSize];
         ByteArrayOutputStream cur = null;
@@ -304,18 +312,41 @@ public class VoiceService extends Service {
             if (System.currentTimeMillis() - lastFire < COOLDOWN_MS) continue;
             lastFire = System.currentTimeMillis();
 
+            // 本地唤醒门控：只有听到"小团小团"（或刚唤醒过）才上传，省流量也避免电视台词误触发
+            boolean woke = true;
+            if (kwsReady && kws != null && kws.isReady()) {
+                boolean inWindow = System.currentTimeMillis() - wakeAt < WAKE_WINDOW_MS;
+                boolean hit = kws.hit(toFloats(audioData));
+                if (hit) {
+                    wakeAt = System.currentTimeMillis();
+                    missCount = 0;
+                    woke = true;
+                    log("听到唤醒词");
+                } else if (inWindow) {
+                    woke = true;
+                } else if (missCount < 3) {
+                    // 连续漏检 3 次后放行一次，避免模型对老人方言失效时完全不响应
+                    missCount++;
+                    log("未唤醒，忽略（" + missCount + "/3）");
+                    continue;
+                } else {
+                    missCount = 0;
+                    log("兜底放行一次");
+                }
+            }
+
             STATUS = "识别中…";
             try {
-                handle(audioData);
+                handle(audioData, woke);
             } catch (Exception e) {
                 log("处理失败: " + e);
             }
-            STATUS = "监听中（免唤醒）";
+            STATUS = kwsReady ? "监听中（喊小团小团）" : "监听中（免唤醒）";
         }
         releaseRecorder();
     }
 
-    private void handle(byte[] pcm) throws Exception {
+    private void handle(byte[] pcm, boolean woke) throws Exception {
         String host = sp.getString("server", "192.168.1.204:3070").trim();
         int fp = port(this, sp);
         // 把电视当前状态一并上报：模型据此判断"继续播放"等有歧义的说法
@@ -325,7 +356,7 @@ public class VoiceService extends Service {
 
         String resp;
         try {
-            resp = post(host, "/voice", pcm, "application/octet-stream", state);
+            resp = post(host, "/voice", pcm, "application/octet-stream", state, woke);
         } catch (java.net.SocketTimeoutException te) {
             log("服务端超时");
             speakFail("网络有点慢，再说一遍", "响应超时", host);
@@ -708,6 +739,10 @@ public class VoiceService extends Service {
     }
 
     static String post(String host, String path, byte[] body, String ctype, String tvState) throws Exception {
+        return post(host, path, body, ctype, tvState, false);
+    }
+
+    static String post(String host, String path, byte[] body, String ctype, String tvState, boolean woke) throws Exception {
         if (!host.startsWith("http")) host = "http://" + host;
         HttpURLConnection c = (HttpURLConnection) new URL(host + path).openConnection();
         c.setConnectTimeout(4000);
@@ -717,6 +752,7 @@ public class VoiceService extends Service {
         c.setRequestProperty("Content-Type", ctype);
         if (tvState != null && !tvState.isEmpty()) c.setRequestProperty("X-TV-State", tvState);
         if (CLIENT_ID != null && !CLIENT_ID.isEmpty()) c.setRequestProperty("X-Client-Id", CLIENT_ID);
+        if (woke) c.setRequestProperty("X-Wake", "1");
         OutputStream os = c.getOutputStream();
         os.write(body);
         os.flush();
@@ -730,6 +766,19 @@ public class VoiceService extends Service {
         in.close();
         c.disconnect();
         return bo.toString("UTF-8");
+    }
+
+    /** PCM16 → float32，给 KWS 用。 */
+    private static float[] toFloats(byte[] pcm) {
+        int n = pcm.length / 2;
+        float[] out = new float[n];
+        for (int i = 0; i < n; i++) {
+            int lo = pcm[i * 2] & 0xff;
+            int hi = pcm[i * 2 + 1];
+            short v = (short) ((hi << 8) | lo);
+            out[i] = v / 32768.0f;
+        }
+        return out;
     }
 
     private static double rms(short[] buf, int n) {
