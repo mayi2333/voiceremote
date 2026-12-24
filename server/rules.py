@@ -236,6 +236,28 @@ def strip_wake(text, client=None):
     return t, False, False
 
 
+def is_wake_only(text):
+    """判断整句是否只是唤醒词。
+
+    端上 KWS 命中“小团小团”时，会把这一整段也上传，服务端不能再把它
+    当指令去模糊匹配（否则会误命中音量之类）。
+    """
+    cfg = load()
+    flat = _flat(text)
+    if not flat:
+        return False
+    for v in _variants(cfg):
+        fv = _flat(v)
+        if fv and flat == fv:
+            return True
+    if len(flat) <= 4:
+        for v in _variants(cfg):
+            fv = _flat(v)
+            if fv and fv.startswith(flat):
+                return True
+    return False
+
+
 def _n(x):
     """把字符串/数字统一成 int（用于集数）。"""
     try:
