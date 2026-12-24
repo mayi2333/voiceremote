@@ -1,0 +1,875 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+老人电视语音遥控 - 服务端（网关 192.168.1.204:3070）
+
+链路：音频 -> ASR(sherpa-onnx/SenseVoice) -> 意图(拼音规则优先/大模型兜底)
+      -> 解析成可直接播放的 m3u8（直播查频道表，点播查采集接口）
+闺蜜机拿到 url 后直接 /action?do=push&url= 播放，无需点搜索结果。
+"""
+import difflib
+import io
+import json
+import os
+import re
+import threading
+import time
+import urllib.parse
+import urllib.request
+import wave
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+import numpy as np
+from pypinyin import lazy_pinyin
+
+import rules
+
+MODEL_DIR = os.environ.get("ASR_MODEL_DIR", "/model")
+LLM_BASE = os.environ.get("LLM_BASE", "http://127.0.0.1:3065/v1").rstrip("/")
+LLM_KEY = os.environ.get("LLM_KEY", "")
+LLM_MODEL = os.environ.get("LLM_MODEL", "deepseek-v4.1-flash")
+ASR_THREADS = int(os.environ.get("ASR_THREADS", "2"))
+PORT = int(os.environ.get("PORT", "3070"))
+DATA_DIR = os.environ.get("DATA_DIR", "/data")
+SR = 16000
+UA = {"User-Agent": "Mozilla/5.0 (Linux; Android 11) AppleWebKit/537.36"}
+
+# ---------------------------------------------------------------- ASR
+_recognizer = None
+_asr_lock = threading.Lock()
+_asr_ready = False
+
+
+def build_asr():
+    global _recognizer, _asr_ready
+    try:
+        import sherpa_onnx
+    except Exception as e:  # noqa: BLE001
+        print("[asr] import failed: %r" % (e,), flush=True)
+        return
+    model = os.path.join(MODEL_DIR, "model.int8.onnx")
+    tokens = os.path.join(MODEL_DIR, "tokens.txt")
+    if not (os.path.exists(model) and os.path.exists(tokens)):
+        print("[asr] model missing in %s" % MODEL_DIR, flush=True)
+        return
+    t0 = time.time()
+    try:
+        _recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+            model=model, tokens=tokens, num_threads=ASR_THREADS,
+            language="zh", use_itn=True, debug=False)
+        _asr_ready = True
+        print("[asr] ready %.1fs threads=%d" % (time.time() - t0, ASR_THREADS), flush=True)
+    except Exception as e:  # noqa: BLE001
+        print("[asr] init failed: %r" % (e,), flush=True)
+
+
+def resample(a, sr_from, sr_to):
+    if sr_from == sr_to or a.size == 0:
+        return a
+    n = int(round(a.size * sr_to / float(sr_from)))
+    if n <= 0:
+        return a
+    xp = np.arange(a.size, dtype=np.float64) / float(sr_from)
+    x = np.arange(n, dtype=np.float64) / float(sr_to)
+    return np.interp(x, xp, a).astype(np.float32)
+
+
+def decode_audio(body):
+    """WAV 或裸 PCM16(16k 单声道) -> float32 16k 单声道。"""
+    if body[:4] == b"RIFF":
+        w = wave.open(io.BytesIO(body))
+        sr, ch, sw = w.getframerate(), w.getnchannels(), w.getsampwidth()
+        raw = w.readframes(w.getnframes())
+        if sw == 2:
+            a = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+        elif sw == 4:
+            a = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+        elif sw == 1:
+            a = (np.frombuffer(raw, dtype="u1").astype(np.float32) - 128.0) / 128.0
+        else:
+            raise ValueError("bad sample width %d" % sw)
+        if ch == 2:
+            a = a.reshape(-1, 2).mean(axis=1)
+    else:
+        sr = SR
+        a = np.frombuffer(body, dtype="<i2").astype(np.float32) / 32768.0
+    return resample(a, sr, SR)
+
+
+def asr(audio):
+    if not _asr_ready or _recognizer is None:
+        return ""
+    with _asr_lock:
+        s = _recognizer.create_stream()
+        s.accept_waveform(SR, audio)
+        _recognizer.decode_stream(s)
+        return (s.result.text or "").strip()
+
+
+# ---------------------------------------------------------------- 拼音归一
+_PUNC = re.compile(r"[\s，。、？！,.?!~…\-—_:：;；\"'“”‘’()（）\[\]【】]+")
+
+
+def clean_text(t):
+    return _PUNC.sub("", t or "")
+
+
+def fuzzy_syl(s):
+    s = s.lower()
+    s = s.replace("zh", "z").replace("ch", "c").replace("sh", "s")
+    if s.endswith("ng"):
+        s = s[:-2] + "n"
+    return s.replace("f", "h").replace("l", "n")
+
+
+def fuzzy_py(t):
+    out = []
+    for ch in clean_text(t):
+        if "\u4e00" <= ch <= "\u9fff":
+            py = lazy_pinyin(ch, errors="ignore")
+            if py:
+                out.append(fuzzy_syl(py[0]))
+    return "".join(out)
+
+
+def sim(a, b):
+    if not a or not b:
+        return 0.0
+    r = difflib.SequenceMatcher(None, a, b).ratio()
+    if a in b or b in a:
+        r = max(r, 0.55 + 0.45 * min(len(a), len(b)) / float(max(len(a), len(b))))
+    return r
+
+
+# ---------------------------------------------------------------- 意图
+
+_CN_NUM = {"一": "1", "二": "2", "三": "3", "四": "4", "五": "5", "六": "6", "七": "7",
+           "八": "8", "九": "9", "十": "10", "十一": "11", "十二": "12", "十三": "13",
+           "十四": "14", "十五": "15", "十六": "16", "十七": "17", "十八": "18",
+           "十九": "19", "二十": "20"}
+
+_SATELLITE = ["湖南", "浙江", "江苏", "东方", "上海", "北京", "安徽", "山东", "广东", "深圳",
+              "湖北", "河南", "河北", "四川", "重庆", "辽宁", "吉林", "黑龙江", "陕西", "甘肃",
+              "宁夏", "青海", "新疆", "西藏", "云南", "贵州", "广西", "江西", "福建", "山西",
+              "内蒙古", "天津", "东南", "海峡", "兵团", "延边", "厦门", "南方", "大湾区"]
+
+_CCTV_RE = re.compile(r"(?:中央|央视|cctv)[\s\-]*([一二三四五六七八九十0-9]{1,3})[\s]*(?:台|套|频道)?")
+_EP_RE = re.compile(r"第?([一二三四五六七八九十0-9]{1,3})[集话期]")
+
+
+def parse_channel(text):
+    t = clean_text(text).lower()
+    m = _CCTV_RE.search(t)
+    if m:
+        n = _CN_NUM.get(m.group(1)) or m.group(1)
+        return "CCTV-%s" % n
+    for s in _SATELLITE:
+        if s in t:
+            return s + "卫视" if not s.endswith("卫视") else s
+    return None
+
+
+_LEAD = re.compile(r"^(?:我)?(?:想|要|想看|想听)?(?:看|放|播|搜|找|来|换到|打开)?(?:一下|一个|一部|个|部|点|点儿|下)?(?:那个|这个)?")
+
+
+def strip_lead(text):
+    t = re.sub(r"^(?:小度小度|小度|你好|喂|哎)", "", clean_text(text))
+    t = _LEAD.sub("", t)
+    # 去掉集数后缀："父母爱情第5集" -> "父母爱情"
+    t = _EP_RE.sub("", t)
+    t = re.sub(r"(?:吧|嘛|噻|啊|呀|哦|咯|哈|咧|呢|得了|的)$", "", t)
+    return t.strip()
+
+
+def parse_episode(text):
+    m = _EP_RE.search(clean_text(text))
+    if not m:
+        return 0
+    v = _CN_NUM.get(m.group(1)) or m.group(1)
+    try:
+        n = int(v)
+        return n if 1 <= n <= 200 else 0
+    except ValueError:
+        return 0
+
+
+LLM_SYS = (
+    "你是电视语音遥控的意图解析器。用户是老人，说方言，语音识别可能有错别字、方言词、口头语。"
+    "你会同时看到「电视当前状态」和「用户原话」，必须结合状态判断真实意图。"
+    "只输出一个JSON对象，不要解释，不要代码块。"
+    "action 只能是: play,pause,next,prev,volume_up,volume_down,mute,open_live,next_channel,"
+    "live_channel,search_vod,resume_last,back,home,none。"
+    "关键区分（必须按状态判断，不要猜）："
+    "- play：继续播当前这个节目。当状态里 now_playing 非空（有在播或暂停中的内容）时用它。"
+    "- resume_last：当前没有任何在播内容，用户想接着上次看的节目往下看。"
+    "  仅当 now_playing 为空且 last_watch 非空时用它。"
+    "- 若 now_playing 和 last_watch 都为空，而用户说继续播放，返回 none。"
+    "live_channel 的 target 给频道名(如 CCTV-1、湖北卫视)；search_vod 的 target 给片名或关键词；其余 target 为空。"
+    '示例: {"action":"play","target":""}'
+)
+_ACTIONS = {"play", "pause", "next", "prev", "volume_up", "volume_down", "mute", "open_live",
+            "next_channel", "live_channel", "search_vod", "resume_last", "back", "home", "none"}
+
+# 这些动作天生有歧义（取决于电视当前状态），必须交给模型结合上下文判断
+AMBIGUOUS = {"play"}
+
+
+def llm_intent(text, ctx=None):
+    if not LLM_KEY:
+        return None
+    user = text
+    if ctx:
+        user = "电视当前状态：%s\n用户原话：%s" % (
+            json.dumps(ctx, ensure_ascii=False), text)
+    body = json.dumps({"model": LLM_MODEL, "temperature": 0, "max_tokens": 80,
+                       "messages": [{"role": "system", "content": LLM_SYS},
+                                    {"role": "user", "content": user}]}).encode()
+    req = urllib.request.Request(
+        LLM_BASE + "/chat/completions", data=body,
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + LLM_KEY})
+    try:
+        with urllib.request.urlopen(req, timeout=8) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+        c = data["choices"][0]["message"]["content"].strip()
+        c = c.replace("```json", "").replace("```", "").strip()
+        m = re.search(r"\{.*\}", c, re.S)
+        if not m:
+            return None
+        j = json.loads(m.group(0))
+        if j.get("action") not in _ACTIONS:
+            return None
+        return {"action": j["action"], "target": (j.get("target") or "").strip(), "conf": 0.75}
+    except Exception as e:  # noqa: BLE001
+        print("[llm] err %r" % (e,), flush=True)
+        return None
+
+
+def intent(text, ctx=None):
+    raw, woke = rules.strip_wake(clean_text(text))
+    if not woke:
+        return {"action": "none", "target": "", "reply": "", "via": "no-wake", "conf": 0.0}
+    raw = rules.apply_corrections(raw)
+    if not raw:
+        return {"action": "none", "target": "", "reply": "", "via": "empty", "conf": 0.0}
+
+    raw = rules.channel_alias(raw)
+
+    ch = parse_channel(raw)
+    if ch:
+        return {"action": "live_channel", "target": ch, "reply": "换到" + ch, "via": "rule", "conf": 0.95}
+
+    upy = fuzzy_py(raw)
+    best, best_conf = None, 0.0
+    for action, phrase in rules.command_phrases():
+        c = sim(upy, fuzzy_py(phrase))
+        if c > best_conf:
+            best, best_conf = action, c
+    if best and best_conf >= 0.66:
+        if best in AMBIGUOUS and ctx is not None:
+            # 有歧义：交给模型看"电视当前状态"再判（play 还是 resume_last）
+            m = llm_intent(raw, ctx)
+            if m and m["action"] in ("play", "resume_last", "none"):
+                return {"action": m["action"], "target": "", "reply": rules.reply(m["action"]),
+                        "via": "llm+ctx", "conf": 0.9}
+        return {"action": best, "target": "", "reply": rules.reply(best),
+                "via": "rule", "conf": round(best_conf, 2)}
+
+    tgt = strip_lead(raw)
+    if tgt and len(tgt) >= 2 and re.search(r"看|放|播|搜|找|来", raw):
+        return {"action": "search_vod", "target": tgt, "ep": parse_episode(raw),
+                "reply": "找" + tgt, "via": "rule", "conf": 0.7}
+
+    r = llm_intent(raw, ctx)
+    if r and r["action"] != "none":
+        return {"action": r["action"], "target": r["target"], "ep": parse_episode(raw),
+                "reply": rules.reply(r["action"]), "via": "llm", "conf": r["conf"]}
+
+    if best and best_conf >= 0.5:
+        return {"action": best, "target": "", "reply": rules.reply(best),
+                "via": "rule-low", "conf": round(best_conf, 2)}
+    return {"action": "none", "target": "", "reply": "", "via": "none", "conf": round(best_conf, 2)}
+
+
+# ---------------------------------------------------------------- 直播频道表
+LIVE_SOURCES = [
+    "https://raw.githubusercontent.com/YueChan/Live/main/IPTV.m3u",
+    "https://raw.githubusercontent.com/vbskycn/iptv/master/tv/iptv4.m3u",
+    "https://raw.githubusercontent.com/hujingguang/ChinaIPTV/main/cnTV_AutoUpdate.m3u8",
+]
+_channels = {"ts": 0, "list": [], "by_name": {}}
+_ch_lock = threading.Lock()
+
+
+def _norm_channel_name(name):
+    n = clean_text(name)
+    n = re.sub(r"(?i)\(?\d{3,4}p\)?", "", n)
+    n = re.sub(r"\[.*?\]", "", n)
+    n = n.replace("高清", "").replace("标清", "").replace("超清", "").replace("HD", "").replace("hd", "")
+    m = re.search(r"(?i)cctv-?(\d{1,2})", n)
+    if m:
+        return "CCTV-%s" % m.group(1)
+    m = re.search(r"(\d{1,2})", n)
+    if "CCTV" in n.upper() and m:
+        return "CCTV-%s" % m.group(1)
+    return n
+
+
+def _parse_m3u(txt):
+    out = []
+    cur = None
+    for line in txt.splitlines():
+        line = line.strip()
+        if line.startswith("#EXTINF"):
+            m = re.search(r",(.+)$", line)
+            cur = m.group(1).strip() if m else None
+        elif line and not line.startswith("#") and cur:
+            if line.startswith("http"):
+                out.append((cur, line))
+            cur = None
+    return out
+
+
+def load_channels(force=False):
+    with _ch_lock:
+        if not force and _channels["list"] and time.time() - _channels["ts"] < 6 * 3600:
+            return _channels["list"]
+        by_name = {}
+        for p in (os.path.join(DATA_DIR, "channels_local.txt"), os.path.join(DATA_DIR, "channels.txt")):
+            if not os.path.exists(p):
+                continue
+            try:
+                for line in open(p, encoding="utf-8", errors="replace"):
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    parts = re.split(r"[,\t|]", line)
+                    if len(parts) >= 2 and parts[1].startswith("http"):
+                        by_name.setdefault(_norm_channel_name(parts[0]), parts[1].strip())
+            except Exception as e:  # noqa: BLE001
+                print("[live] local err %r" % (e,), flush=True)
+
+        # 本地验证过的频道表已存在时，不再混入远端杂项（英文台名会让“换台”跳到不认识的地方）
+        for url in ([] if len(by_name) >= 10 else LIVE_SOURCES):
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=8) as r:
+                    txt = r.read().decode("utf-8", "replace")
+                for name, u in _parse_m3u(txt):
+                    k = _norm_channel_name(name)
+                    if k and k not in by_name:
+                        by_name[k] = u
+            except Exception as e:  # noqa: BLE001
+                print("[live] src err %s %r" % (url[:48], repr(e)[:80]), flush=True)
+
+        lst = [{"name": k, "url": v} for k, v in by_name.items()]
+        lst.sort(key=lambda x: (0 if x["name"].startswith("CCTV") else 1, x["name"]))
+        _channels.update({"ts": time.time(), "list": lst, "by_name": by_name})
+        print("[live] channels=%d" % len(lst), flush=True)
+        return lst
+
+
+_CCTV_KEY = re.compile(r"^CCTV-(\d{1,2})$")
+
+
+def find_channel(q):
+    """严格匹配：CCTV 按台号，卫视按省份名。宁可说找不到，也不能放错台。"""
+    if not q:
+        return None
+    load_channels()
+    by_name = _channels["by_name"]
+    qn = _norm_channel_name(q)
+    if qn in by_name:
+        return {"name": qn, "url": by_name[qn]}
+    m = _CCTV_KEY.match(qn)
+    if m:
+        k = "CCTV-%d" % int(m.group(1))
+        if k in by_name:
+            return {"name": k, "url": by_name[k]}
+        return None
+    base = qn.replace("卫视", "")
+    if base:
+        for name, url in by_name.items():
+            if name.endswith("卫视") and name.replace("卫视", "") == base:
+                return {"name": name, "url": url}
+    return None
+
+
+_live_state = {"name": "", "ts": 0}
+
+
+def next_channel():
+    lst = load_channels()
+    if not lst:
+        return None
+    cur = _live_state.get("name")
+    idx = 0
+    for i, it in enumerate(lst):
+        if it["name"] == cur:
+            idx = (i + 1) % len(lst)
+            break
+    it = lst[idx]
+    _live_state.update({"name": it["name"], "ts": time.time()})
+    return it
+
+
+# ---------------------------------------------------------------- 点播搜索
+VOD_APIS = [
+    ("modu", "https://caiji.moduapi.cc/api.php/provide/vod/"),
+    ("apibdzy", "https://api.apibdzy.com/api.php/provide/vod/"),
+    ("guangsu", "https://api.guangsuapi.com/api.php/provide/vod/"),
+    ("ffzy", "https://api.ffzyapi.com/api.php/provide/vod/"),
+]
+
+
+def _api_search(name, base, kw, timeout=5):
+    try:
+        sep = "&" if "?" in base else "?"
+        url = base + sep + "ac=videolist&wd=" + urllib.parse.quote(kw)
+        with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+        out = []
+        for it in (data.get("list") or [])[:12]:
+            out.append({"api": name, "title": (it.get("vod_name") or "").strip(),
+                        "vod_id": str(it.get("vod_id") or "").strip(),
+                        "play": it.get("vod_play_url") or "",
+                        "play_from": it.get("vod_play_from") or "",
+                        "remarks": it.get("vod_remarks") or ""})
+        return out
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _episodes(play):
+    """解析 vod_play_url；多线路用 $$$ 分隔，取第一条非空线路。"""
+    ep_list = []
+    play = (play or "").strip()
+    if not play:
+        return ep_list
+    first_line = play.split("$$$")[0]
+    for seg in first_line.split("#"):
+        if not seg.strip():
+            continue
+        if "$" in seg:
+            label, url = seg.split("$", 1)
+        else:
+            label, url = "", seg
+        ep_list.append((label.strip(), url.strip()))
+    return ep_list
+
+
+def search_vod(kw, ep=0):
+    kw = (kw or "").strip()
+    if not kw:
+        return None
+    with ThreadPoolExecutor(max_workers=len(VOD_APIS)) as ex:
+        futs = [ex.submit(_api_search, n, b, kw) for n, b in VOD_APIS]
+        results = []
+        for f in futs:
+            try:
+                results.extend(f.result(timeout=6))
+            except Exception:  # noqa: BLE001
+                pass
+    if not results:
+        return None
+    kwpy = fuzzy_py(kw)
+    best, score = None, 0.0
+    for it in results:
+        t = clean_text(it["title"])
+        c = sim(kw, t)
+        if c < 0.9:
+            c = max(c, sim(kwpy, fuzzy_py(t)))
+        if kw in t:
+            c = max(c, 0.86)
+        if c > score:
+            best, score = it, c
+    if not best or score < 0.6:
+        return None
+    eps = _episodes(best["play"])
+    if not eps:
+        return None
+    idx = 0
+    if ep > 0 and ep <= len(eps):
+        idx = ep - 1
+    label, url = eps[idx]
+    return {"title": best["title"], "url": url, "ep_label": label or ("第%d集" % (idx + 1)),
+            "ep_index": idx + 1, "ep_total": len(eps), "api": best["api"],
+            "vod_id": best.get("vod_id") or "", "flag": (best.get("play_from") or "").split("$$$")[0],
+            "direct": ".m3u8" in url or ".mp4" in url, "score": round(score, 2)}
+
+
+# ---------------------------------------------------------------- 执行解析
+EXEC_ACTIONS = {"live_channel", "open_live", "next_channel", "search_vod", "resume_last"}
+
+
+def resolve(r):
+    """把意图补成可执行指令：给出 url 或 control 类型。"""
+    a = r.get("action")
+    if a not in EXEC_ACTIONS:
+        return r
+    if a == "live_channel":
+        ch = find_channel(r.get("target") or "")
+        if ch:
+            _live_state.update({"name": ch["name"], "ts": time.time()})
+            r.update({"url": ch["url"], "title": ch["name"], "reply": "换到" + ch["name"]})
+        else:
+            r.update({"action": "none", "reply": ""})
+        return r
+    if a == "open_live":
+        ch = find_channel("CCTV-1") or (load_channels() or [None])[0]
+        if ch:
+            _live_state.update({"name": ch["name"], "ts": time.time()})
+            r.update({"action": "live_channel", "url": ch["url"], "title": ch["name"],
+                      "reply": "打开" + ch["name"]})
+        else:
+            r.update({"action": "none", "reply": ""})
+        return r
+    if a == "next_channel":
+        ch = next_channel()
+        if ch:
+            r.update({"action": "live_channel", "url": ch["url"], "title": ch["name"],
+                      "reply": "换到" + ch["name"]})
+        else:
+            r.update({"action": "none", "reply": ""})
+        return r
+    if a == "resume_last":
+        lw = last_watch()
+        if lw and lw.get("vod_id") and lw.get("site"):
+            r.update({"action": "search_vod", "site": lw["site"], "vod_id": lw["vod_id"],
+                      "title": lw.get("title", ""), "flag": lw.get("flag", ""),
+                      "ep_label": lw.get("ep_label", ""), "url": "", "position": -1,
+                      "ep_index": lw.get("ep_index", 1),
+                      "reply": rules.reply("resume_last")})
+        else:
+            r.update({"action": "none", "reply": rules.reply("resume_empty")})
+        return r
+    # search_vod
+    got = search_vod(r.get("target"), r.get("ep") or 0)
+    if got:
+        save_last_watch(got)
+        r.update({"action": "search_vod", "url": got["url"], "title": got["title"],
+                  "word": r.get("target") or got["title"], "site": got["api"],
+                  "vod_id": got.get("vod_id", ""),
+                  "flag": got.get("flag", ""), "ep_label": got["ep_label"],
+                  "ep_index": got["ep_index"], "ep_total": got["ep_total"],
+                  "direct": got["direct"], "reply": "放" + got["title"] + got["ep_label"]})
+        return r
+    # 规则拿到的关键词没搜到：让大模型猜一个片名再试一次
+    if r.get("via") == "rule" and LLM_KEY:
+        guess = llm_intent("我想看" + (r.get("target") or ""))
+        t = (guess or {}).get("target") or ""
+        if t and t != r.get("target"):
+            got = search_vod(t, r.get("ep") or 0)
+            if got:
+                r.update({"action": "search_vod", "url": got["url"], "title": got["title"],
+                          "ep_label": got["ep_label"], "ep_index": got["ep_index"],
+                          "ep_total": got["ep_total"], "direct": got["direct"], "via": "llm+rule",
+                          "reply": "放" + got["title"] + got["ep_label"]})
+                return r
+    r.update({"action": "none", "reply": ""})
+    return r
+
+
+SITE_NAMES = {
+    "modu": "魔都资源",
+    "apibdzy": "百度资源",
+    "guangsu": "光速资源",
+    "ffzy": "非凡资源",
+}
+
+# FongMi / TVBox 配置：type=3 为 CMS 采集站，搜索、剧集列表、自动下一集、历史续播全部由 FongMi 原生负责
+# ---------------------------------------------------------------- 对话日志（供后续调优）
+LOG_PATH = os.path.join(DATA_DIR, "voice_log.jsonl")
+LOG_MAX = 2 * 1024 * 1024  # 超过 2MB 滚动，避免撑爆小机器磁盘
+_log_lock = threading.Lock()
+
+
+def log_turn(text, r, ctx=None, extra=None):
+    """每次识别都落一条，重点保留没听懂/没找到的，用来调纠错词和搜片。"""
+    try:
+        rec = {
+            "ts": int(time.time()),
+            "text": text,
+            "action": r.get("action"),
+            "target": r.get("target", ""),
+            "site": r.get("site", ""),
+            "title": r.get("title", ""),
+            "ep": r.get("ep_label", ""),
+            "via": r.get("via", ""),
+            "conf": r.get("conf", 0),
+            "ms": r.get("ms", 0),
+        }
+        if ctx:
+            np = ctx.get("now_playing") or {}
+            lw = ctx.get("last_watch") or {}
+            rec["now"] = np.get("title", "")
+            rec["last"] = lw.get("title", "")
+        if extra:
+            rec.update(extra)
+        line = json.dumps(rec, ensure_ascii=False)
+        with _log_lock:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > LOG_MAX:
+                try:
+                    os.replace(LOG_PATH, LOG_PATH + ".1")
+                except Exception:  # noqa: BLE001
+                    pass
+            with open(LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+    except Exception as e:  # noqa: BLE001
+        print("[log] err %r" % (e,), flush=True)
+
+
+def read_log(n=50, bad_only=False):
+    """倒序返回最近 n 条；bad_only 只给需要调优的（没听懂/没找到）。"""
+    out = []
+    try:
+        with open(LOG_PATH, encoding="utf-8") as f:
+            for ln in f:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    rec = json.loads(ln)
+                except Exception:  # noqa: BLE001
+                    continue
+                if bad_only and rec.get("action") not in ("none", None):
+                    continue
+                out.append(rec)
+    except FileNotFoundError:
+        return []
+    return out[-n:][::-1]
+
+
+# ---------------------------------------------------------------- 电视状态上下文
+def build_ctx(state_obj=None, header=None):
+    """
+    汇总"电视现在怎么样"，交给模型判断有歧义的说法。
+    来源：App 上报的 /media（now_playing）+ 服务端记住的 last_watch。
+    """
+    now = state_obj
+    if now is None and header:
+        try:
+            now = json.loads(urllib.parse.unquote(header))
+        except Exception:  # noqa: BLE001
+            now = None
+    ctx = {"now_playing": None, "last_watch": None}
+    if isinstance(now, dict):
+        title = (now.get("title") or "").strip()
+        try:
+            st = int(now.get("state") or 0)
+        except Exception:  # noqa: BLE001
+            st = 0
+        if title and st >= 2:
+            ctx["now_playing"] = {"title": title, "position_ms": now.get("position"),
+                                  "duration_ms": now.get("duration"),
+                                  "paused": st == 3}
+    lw = last_watch()
+    if lw and lw.get("title"):
+        ctx["last_watch"] = {"title": lw.get("title"), "ep_label": lw.get("ep_label"),
+                             "ago_min": max(0, int((time.time() - lw.get("ts", 0)) / 60))}
+    return ctx
+
+
+# ---------------------------------------------------------------- 上次观看 & 续播
+LW_PATH = os.path.join(DATA_DIR, "last_watch.json")
+_lw = {"data": None, "mtime": 0}
+
+
+def last_watch():
+    try:
+        mt = os.path.getmtime(LW_PATH)
+    except OSError:
+        return _lw["data"]
+    if _lw["data"] is not None and mt == _lw["mtime"]:
+        return _lw["data"]
+    try:
+        with open(LW_PATH, encoding="utf-8") as f:
+            _lw["data"] = json.load(f)
+        _lw["mtime"] = mt
+    except Exception:  # noqa: BLE001
+        pass
+    return _lw["data"]
+
+
+def save_last_watch(got):
+    data = {"site": got.get("api"), "vod_id": got.get("vod_id", ""),
+            "title": got.get("title", ""), "flag": got.get("flag", ""),
+            "ep_label": got.get("ep_label", ""), "ep_index": got.get("ep_index", 1),
+            "ts": int(time.time())}
+    if not data["site"] or not data["vod_id"]:
+        return
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(LW_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        _lw.update({"data": data, "mtime": os.path.getmtime(LW_PATH)})
+        print("[lw] %s %s %s" % (data["title"], data["ep_label"], data["vod_id"]), flush=True)
+    except Exception as e:  # noqa: BLE001
+        print("[lw] save err %r" % (e,), flush=True)
+
+
+def cast_step(lw, cfg):
+    return {"op": "cast", "config": cfg, "site": lw.get("site", ""),
+            "vod_id": lw.get("vod_id", ""), "title": lw.get("title", ""),
+            "flag": lw.get("flag", ""), "ep_label": lw.get("ep_label", ""),
+            "position": -1}
+
+
+def steps(r):
+    """给 APK 的步骤；歧义已在 intent 阶段由模型结合状态判定。"""
+    return rules.steps_for(r)
+
+
+TVBOX_JSON = {
+    "sites": [
+        {"key": n, "name": SITE_NAMES.get(n, n), "type": 3, "api": b,
+         "searchable": 1, "quickSearch": 1, "filterable": 1}
+        for n, b in VOD_APIS
+    ],
+    "lives": [{"name": "央视卫视", "url": "__LIVE__", "ua": ""}],
+    "wallpaper": "",
+    "spider": "",
+    "flags": ["youku", "qq", "iqiyi", "qiyi", "letv", "sohu", "pptv", "mgtv", "bilibili"],
+}
+
+
+# ---------------------------------------------------------------- HTTP
+class H(BaseHTTPRequestHandler):
+    server_version = "VoiceRemote/1.1"
+
+    def log_message(self, fmt, *args):  # noqa: A003
+        print("[http] " + fmt % args, flush=True)
+
+    def _send(self, obj, code=200, ctype="application/json; charset=utf-8"):
+        if isinstance(obj, (dict, list)):
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        elif isinstance(obj, str):
+            body = obj.encode("utf-8")
+        else:
+            body = obj
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):  # noqa: N802
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "*")
+        self.end_headers()
+
+    def do_GET(self):  # noqa: N802
+        u = urlparse(self.path)
+        q = parse_qs(u.query)
+        host = self.headers.get("Host") or "127.0.0.1:%d" % PORT
+        if u.path in ("/health", "/"):
+            return self._send({"ok": True, "asr": _asr_ready, "model": LLM_MODEL,
+                               "llm": bool(LLM_KEY), "channels": len(_channels["list"]),
+                               "live": _live_state.get("name"),
+                               "wake_word": rules.wake_word(),
+                               "last_watch": (last_watch() or {}).get("title", ""),
+                               "uptime": int(time.time() - START)})
+        if u.path == "/channels":
+            return self._send(load_channels())
+        if u.path == "/channel":
+            it = find_channel(q.get("q", [""])[0])
+            return self._send(it or {"name": "", "url": ""})
+        if u.path == "/search":
+            got = search_vod(q.get("q", [""])[0], int((q.get("ep") or ["0"])[0] or 0))
+            return self._send(got or {"err": "not found"})
+        if u.path == "/tvbox.json":
+            cfg = json.loads(json.dumps(TVBOX_JSON))
+            cfg["lives"][0]["url"] = "http://%s/live.m3u" % host
+            return self._send(cfg)
+        if u.path == "/live.m3u":
+            lines = ["#EXTM3U"]
+            for it in load_channels():
+                lines.append('#EXTINF:-1 tvg-name="%s",%s' % (it["name"], it["name"]))
+                lines.append(it["url"])
+            return self._send("\n".join(lines), ctype="audio/x-mpegurl")
+        if u.path == "/intent":
+            r = resolve(intent(q.get("text", [""])[0]))
+            r["config_url"] = "http://%s/tvbox.json" % host
+            r["steps"] = steps(r)
+            return self._send(r)
+        if u.path == "/resume":
+            lw = last_watch()
+            if not lw or not lw.get("vod_id"):
+                return self._send({"ok": False, "steps": [],
+                                   "reply": rules.reply("resume_empty")})
+            return self._send({"ok": True, "steps": [cast_step(lw, "http://%s/tvbox.json" % host)],
+                               "reply": rules.reply("resume_last"),
+                               "title": lw.get("title", ""),
+                               "ep_label": lw.get("ep_label", "")})
+        if u.path == "/logs":
+            n = int((q.get("n") or ["50"])[0] or 50)
+            bad = (q.get("bad") or [""])[0] in ("1", "true", "yes")
+            return self._send({"n": n, "bad_only": bad, "items": read_log(n, bad)})
+        if u.path == "/rules":
+            return self._send(rules.load())
+        if u.path == "/reload":
+            rules._cache["cfg"] = None
+            rules.load()
+            return self._send({"ok": True, "rules": rules.CONF_PATH})
+        return self._send({"err": "not found"}, 404)
+
+    def do_POST(self):  # noqa: N802
+        u = urlparse(self.path)
+        n = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(n) if n else b""
+        if u.path == "/intent":
+            try:
+                j = json.loads(body.decode("utf-8", "replace") or "{}")
+            except Exception:  # noqa: BLE001
+                j = {}
+            ctx = build_ctx(j.get("state"), self.headers.get("X-TV-State"))
+            t0 = time.time()
+            r = resolve(intent(j.get("text", ""), ctx))
+            r["ms"] = int((time.time() - t0) * 1000)
+            host = self.headers.get("Host") or "127.0.0.1:%d" % PORT
+            r["config_url"] = "http://%s/tvbox.json" % host
+            r["steps"] = steps(r)
+            log_turn(j.get("text", ""), r, ctx, {"src": "intent"})
+            return self._send(r)
+        if u.path in ("/asr", "/voice"):
+            t0 = time.time()
+            if not body:
+                return self._send({"err": "empty"}, 400)
+            try:
+                audio = decode_audio(body)
+            except Exception as e:  # noqa: BLE001
+                return self._send({"err": "decode %r" % (e,)}, 400)
+            dur = audio.size / float(SR)
+            t1 = time.time()
+            text = asr(audio)
+            t2 = time.time()
+            ctx = build_ctx(None, self.headers.get("X-TV-State"))
+            r = resolve(intent(text, ctx))
+            t3 = time.time()
+            host = self.headers.get("Host") or "127.0.0.1:%d" % PORT
+            r["config_url"] = "http://%s/tvbox.json" % host
+            r["steps"] = steps(r)
+            r.update({"text": text, "dur": round(dur, 2), "asr_ms": int((t2 - t1) * 1000),
+                      "intent_ms": int((t3 - t2) * 1000), "ms": int((t3 - t0) * 1000)})
+            log_turn(text, r, ctx, {"asr_ms": r.get("asr_ms"), "dur": dur})
+            print("[voice] %.1fs %r -> %s/%s url=%s via=%s %dms" % (
+                dur, text, r.get("action"), r.get("target", ""),
+                (r.get("url") or "")[:60], r.get("via"), r["ms"]), flush=True)
+            return self._send(r)
+        return self._send({"err": "not found"}, 404)
+
+
+START = time.time()
+
+if __name__ == "__main__":
+    os.makedirs(DATA_DIR, exist_ok=True)
+    rules.save_defaults_if_missing()
+    threading.Thread(target=build_asr, daemon=True).start()
+    threading.Thread(target=load_channels, kwargs={"force": True}, daemon=True).start()
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)
+    srv.daemon_threads = True
+    print("[boot] 0.0.0.0:%d model=%s" % (PORT, MODEL_DIR), flush=True)
+    srv.serve_forever()

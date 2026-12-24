@@ -1,0 +1,44 @@
+import os, sys, time
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from deploy.gw import conn, put, run
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LLM_BASE = os.environ.get("LLM_BASE", "http://127.0.0.1:3065/v1")
+LLM_KEY = os.environ.get("LLM_KEY", "")
+
+APP = '/opt/voiceremote'
+
+c = conn()
+print('[1] upload', flush=True)
+put(c, os.path.join(ROOT, 'server', 'asr_server.py'), APP + '/asr_server.py')
+put(c, os.path.join(ROOT, 'server', 'rules.py'), APP + '/rules.py')
+
+print('[2] build', flush=True)
+out, err = run(c, 'cd %s && docker build -t voiceremote:1 . 2>&1 | tail -4' % APP, 600)
+print(out, flush=True)
+
+print('[3] restart', flush=True)
+run(c, 'docker rm -f voiceremote 2>/dev/null; true', 90)
+cmd = ('docker run -d --name voiceremote --restart unless-stopped --network host '
+       '-v %s/model:/model:ro -v %s/data:/data '
+       '-e ASR_MODEL_DIR=/model -e DATA_DIR=/data -e PORT=3070 '
+       '-e LLM_BASE=%s -e LLM_KEY=%s ' % (LLM_BASE, LLM_KEY) +
+       '-e LLM_MODEL=deepseek-v4.1-flash -e ASR_THREADS=2 voiceremote:1' % (APP, APP))
+out, err = run(c, cmd, 120)
+print('id:', out.strip()[:16], err.strip()[:200], flush=True)
+
+print('[4] wait', flush=True)
+for i in range(20):
+    time.sleep(4)
+    out, _ = run(c, 'docker exec voiceremote python -c "import urllib.request;print(urllib.request.urlopen(\'http://127.0.0.1:3070/health\',timeout=4).read().decode())" 2>&1', 30)
+    s = out.strip()
+    if s.startswith('{'):
+        print('  ', s[:200], flush=True)
+        if '"asr": true' in s:
+            break
+
+print('[5] logs', flush=True)
+out, _ = run(c, 'docker logs --tail 12 voiceremote 2>&1; echo ---; docker ps --format "{{.Names}} {{.Status}}"', 60)
+print(out, flush=True)
+c.close()
+print('DONE', flush=True)

@@ -1,0 +1,709 @@
+package com.family.voiceremote;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.media.AudioFormat;
+import android.media.AudioManager;
+import android.media.AudioRecord;
+import android.media.MediaRecorder;
+import android.os.Build;
+import android.os.IBinder;
+import android.speech.tts.TextToSpeech;
+import android.util.Log;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.util.Locale;
+
+/**
+ * 免唤醒语音遥控：常驻收音 -> 本地端点检测 -> 网关识别+理解 -> 驱动 FongMi。
+ * 防误触发三重门槛：能量突增、有效语音时长、服务端意图必须命中。
+ */
+public class VoiceService extends Service {
+
+    private static final String TAG = "VoiceRemote";
+    private static final int SR = 16000;
+    private static final String CHANNEL_ID = "voiceremote";
+    private static final int NOTI_ID = 1002;
+
+    // 端点检测参数
+    private static final double ENERGY_ON = 0.028;      // 起录阈值
+    private static final double ENERGY_KEEP = 0.014;    // 续录阈值
+    private static final int MIN_SPEECH_MS = 420;       // 有效语音最短时长
+    private static final int SILENCE_END_MS = 620;      // 静音多久判定说完
+    private static final int MAX_RECORD_MS = 6000;      // 单句上限
+    private static final int PREROLL_MS = 260;          // 前置缓冲，避免吃掉首字
+    private static final long COOLDOWN_MS = 900;        // 两次识别最小间隔
+
+    public static volatile boolean RUNNING = false;
+    public static volatile String STATUS = "未启动";
+    public static volatile String LOG = "";
+
+    private volatile boolean stop = false;
+    private Thread worker;
+    private AudioRecord recorder;
+    private TextToSpeech tts;
+    private AudioManager audio;
+    private SharedPreferences sp;
+    private volatile long lastFire = 0;
+    private android.os.PowerManager.WakeLock cpuLock;
+
+    static void log(String s) {
+        String t = new java.text.SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(new java.util.Date());
+        String line = t + "  " + s;
+        LOG = line + "\n" + LOG;
+        if (LOG.length() > 4000) LOG = LOG.substring(0, 4000);
+        Log.i(TAG, s);
+    }
+
+    /** 主界面上的“测试”按钮：不走麦克风，直接把文字发给网关验证链路。 */
+    public static void testText(Context ctx, String text) {
+        final Context app = ctx.getApplicationContext();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    SharedPreferences p = app.getSharedPreferences("cfg", Context.MODE_PRIVATE);
+                    String host = p.getString("server", "192.168.1.204:3070");
+                    JSONObject body = new JSONObject();
+                    body.put("text", text);
+                    String resp = post(host, "/intent", body.toString().getBytes("UTF-8"), "application/json");
+                    log("测试: " + text + " -> " + resp);
+                    JSONObject j = new JSONObject(resp);
+                    exec(app, j, p);
+                } catch (Exception e) {
+                    log("测试失败: " + e);
+                }
+            }
+        }).start();
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        sp = getSharedPreferences("cfg", MODE_PRIVATE);
+        audio = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        createChannel();
+        tts = new TextToSpeech(this, new TextToSpeech.OnInitListener() {
+            @Override
+            public void onInit(int status) {
+                if (status == TextToSpeech.SUCCESS) {
+                    tts.setLanguage(Locale.CHINA);
+                    tts.setSpeechRate(1.15f);
+                }
+            }
+        });
+    }
+
+    private void createChannel() {
+        if (Build.VERSION.SDK_INT < 26) return;
+        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "语音遥控", NotificationManager.IMPORTANCE_LOW);
+        ch.setSound(null, null);
+        nm.createNotificationChannel(ch);
+    }
+
+    private void notifyForeground() {
+        Intent i = new Intent(this, MainActivity.class);
+        int flag = Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0;
+        PendingIntent pi = PendingIntent.getActivity(this, 0, i, flag);
+        Notification.Builder b = Build.VERSION.SDK_INT >= 26
+                ? new Notification.Builder(this, CHANNEL_ID)
+                : new Notification.Builder(this);
+        b.setContentTitle("语音遥控运行中")
+                .setContentText("说“下一集”“声音大点”“看中央一台”")
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setOngoing(true)
+                .setContentIntent(pi);
+        startForeground(NOTI_ID, b.build());
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (RUNNING) return START_STICKY;
+        notifyForeground();
+        acquireCpuLock();
+        RUNNING = true;
+        stop = false;
+        STATUS = "启动中…";
+        log("服务启动");
+        worker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                loop();
+            }
+        }, "voice-loop");
+        worker.start();
+        return START_STICKY;
+    }
+
+    @Override
+    public void onDestroy() {
+        stop = true;
+        RUNNING = false;
+        STATUS = "已停止";
+        log("服务停止");
+        releaseRecorder();
+        releaseCpuLock();
+        if (tts != null) {
+            tts.stop();
+            tts.shutdown();
+            tts = null;
+        }
+        super.onDestroy();
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    /** 关屏后 CPU 会休眠，AudioRecord 就停了；持一把 partial wakelock 保持常听。 */
+    private void acquireCpuLock() {
+        try {
+            if (cpuLock != null && cpuLock.isHeld()) return;
+            android.os.PowerManager pm = (android.os.PowerManager)
+                    getSystemService(Context.POWER_SERVICE);
+            if (pm == null) return;
+            cpuLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "voiceremote:cpu");
+            cpuLock.setReferenceCounted(false);
+            cpuLock.acquire();
+            log("已保持后台收音");
+        } catch (Exception e) {
+            Log.w(TAG, "wakelock fail " + e);
+        }
+    }
+
+    private void releaseCpuLock() {
+        try {
+            if (cpuLock != null && cpuLock.isHeld()) cpuLock.release();
+        } catch (Exception ignored) {
+        }
+        cpuLock = null;
+    }
+
+    private void releaseRecorder() {
+        AudioRecord r = recorder;
+        recorder = null;
+        if (r != null) {
+            try {
+                r.stop();
+            } catch (Exception ignored) {
+            }
+            try {
+                r.release();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void loop() {
+        int min = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+        int bufSize = Math.max(min, SR / 5 * 2);
+        try {
+            recorder = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, SR,
+                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufSize * 4);
+        } catch (Exception e) {
+            log("麦克风初始化失败: " + e);
+            STATUS = "麦克风不可用";
+            return;
+        }
+        if (recorder.getState() != AudioRecord.STATE_INITIALIZED) {
+            log("麦克风被占用或未授权");
+            STATUS = "麦克风不可用";
+            return;
+        }
+        STATUS = "监听中（免唤醒）";
+        log("开始监听");
+
+        short[] buf = new short[bufSize];
+        ByteArrayOutputStream cur = null;
+        int prerollBytes = SR * 2 * PREROLL_MS / 1000;
+        byte[] preroll = new byte[prerollBytes];
+        int preLen = 0;
+        int speechMs = 0;
+        int silenceMs = 0;
+        boolean active = false;
+
+        try {
+            recorder.startRecording();
+        } catch (Exception e) {
+            log("录音启动失败: " + e);
+            STATUS = "录音失败";
+            return;
+        }
+
+        while (!stop) {
+            int n = recorder.read(buf, 0, buf.length);
+            if (n <= 0) {
+                sleep(20);
+                continue;
+            }
+            double rms = rms(buf, n);
+            int chunkMs = (int) (n * 1000L / SR);
+            byte[] pcm = toBytes(buf, n);
+
+            if (!active) {
+                preLen = pushRing(preroll, preLen, pcm);
+                if (rms >= ENERGY_ON) {
+                    active = true;
+                    speechMs = chunkMs;
+                    silenceMs = 0;
+                    cur = new ByteArrayOutputStream();
+                    cur.write(preroll, 0, preLen);
+                    cur.write(pcm, 0, pcm.length);
+                    preLen = 0;
+                    STATUS = "听到声音…";
+                }
+                continue;
+            }
+
+            cur.write(pcm, 0, pcm.length);
+            if (rms >= ENERGY_KEEP) {
+                speechMs += chunkMs;
+                silenceMs = 0;
+            } else {
+                silenceMs += chunkMs;
+            }
+
+            int totalMs = speechMs + silenceMs;
+            boolean done = (silenceMs >= SILENCE_END_MS && speechMs >= MIN_SPEECH_MS)
+                    || totalMs >= MAX_RECORD_MS;
+            if (!done) continue;
+
+            byte[] audioData = cur.toByteArray();
+            cur = null;
+            boolean usable = speechMs >= MIN_SPEECH_MS;
+            active = false;
+            speechMs = 0;
+            silenceMs = 0;
+            preLen = 0;
+            STATUS = "监听中（免唤醒）";
+
+            if (!usable) continue;
+            if (System.currentTimeMillis() - lastFire < COOLDOWN_MS) continue;
+            lastFire = System.currentTimeMillis();
+
+            STATUS = "识别中…";
+            try {
+                handle(audioData);
+            } catch (Exception e) {
+                log("处理失败: " + e);
+            }
+            STATUS = "监听中（免唤醒）";
+        }
+        releaseRecorder();
+    }
+
+    private void handle(byte[] pcm) throws Exception {
+        String host = sp.getString("server", "192.168.1.204:3070").trim();
+        int fp = port(this, sp);
+        // 把电视当前状态一并上报：模型据此判断"继续播放"等有歧义的说法
+        String state = fp > 0 ? tvState(fp) : "";
+        long t0 = System.currentTimeMillis();
+        String resp = post(host, "/voice", pcm, "application/octet-stream", state);
+        JSONObject j = new JSONObject(resp);
+        String text = j.optString("text", "");
+        String action = j.optString("action", "none");
+        long cost = System.currentTimeMillis() - t0;
+        if (text.isEmpty()) {
+            log("没听清（" + cost + "ms）");
+            return;
+        }
+        log("听: " + text + " -> " + action + "（" + cost + "ms）");
+        if ("none".equals(action)) return;
+        exec(this, j, sp);
+    }
+
+    /**
+     * 通用步骤执行器。
+     * APK 只认 6 种原语，所有业务逻辑（频道、片名解析、纠错词、播报语）都在服务端。
+     * 以后加台、换源、改说法，只改服务端 rules.json，APK 不用重装。
+     */
+    static void exec(Context ctx, JSONObject j, SharedPreferences p) throws Exception {
+        String reply = j.optString("reply", "");
+        int port = port(ctx, p);
+        JSONArray steps = j.optJSONArray("steps");
+        if (port <= 0) {
+            log("找不到 FongMi，请先打开影视 App");
+            return;
+        }
+        AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+
+        if (steps == null || steps.length() == 0) {
+            log("服务端没有下发步骤");
+            return;
+        }
+        wakeScreen(ctx);
+        for (int i = 0; i < steps.length(); i++) {
+            JSONObject st = steps.optJSONObject(i);
+            if (st == null) continue;
+            String op = st.optString("op", "none");
+            switch (op) {
+                case "control":
+                    control(port, st.optString("type", "play"));
+                    break;
+                case "volume": {
+                    String mode = st.optString("mode", "up");
+                    if ("mute".equals(mode)) {
+                        am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0);
+                    } else if ("up".equals(mode)) {
+                        am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, 0);
+                    } else {
+                        am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, 0);
+                    }
+                    break;
+                }
+                case "home":
+                    ctx.startActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                    break;
+                case "back":
+                    openFongMi(ctx, port);
+                    break;
+                case "open":
+                    openFongMi(ctx, port);
+                    sleep(st.optLong("wait", 350));
+                    break;
+                case "push":
+                    push(port, st.optString("url", ""));
+                    break;
+                case "key":
+                    key(port, st.optString("key", "ok"));
+                    break;
+                case "cast":
+                    cast(port, st.optString("config", ""), st.optString("site", ""),
+                            st.optString("vod_id", ""), st.optString("title", ""),
+                            st.optString("ep_label", ""), st.optString("flag", ""));
+                    break;
+                case "toast":
+                    break;
+                case "none":
+                default:
+                    log("无动作");
+                    break;
+            }
+            long wait = st.optLong("wait", 0);
+            if (wait > 0 && i < steps.length() - 1) sleep(wait);
+        }
+        if (ctx instanceof VoiceService) ((VoiceService) ctx).speak(reply);
+    }
+
+    private void speak(String s) {
+        if (tts == null || s == null || s.isEmpty()) return;
+        try {
+            tts.speak(s, TextToSpeech.QUEUE_FLUSH, null, "vr");
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** 读 FongMi 的 /media，压缩成 {state,title,position,duration} 并 URL 编码。 */
+    private static String tvState(int port) {
+        String body = httpGet("http://127.0.0.1:" + port + "/media", 900);
+        if (body.isEmpty()) return "";
+        try {
+            JSONObject o = new JSONObject(body);
+            JSONObject st = new JSONObject();
+            st.put("state", o.optInt("state", 0));
+            st.put("title", o.optString("title", ""));
+            st.put("position", o.optLong("position", 0));
+            st.put("duration", o.optLong("duration", 0));
+            return URLEncoder.encode(st.toString(), "UTF-8");
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** 关屏状态下收到指令时点亮屏幕；不需要锁屏密码时直接亮。 */
+    private static void wakeScreen(Context ctx) {
+        try {
+            android.os.PowerManager pm = (android.os.PowerManager)
+                    ctx.getSystemService(Context.POWER_SERVICE);
+            if (pm == null) return;
+            @SuppressWarnings("deprecation")
+            android.os.PowerManager.WakeLock wl = pm.newWakeLock(
+                    android.os.PowerManager.SCREEN_BRIGHT_WAKE_LOCK
+                            | android.os.PowerManager.ACQUIRE_CAUSES_WAKEUP
+                            | android.os.PowerManager.ON_AFTER_RELEASE, "voiceremote:cmd");
+            wl.acquire(5000);
+            wl.release();
+        } catch (Exception e) {
+            Log.w(TAG, "wake fail " + e);
+        }
+    }
+
+
+    private static String httpGet(String url, int timeoutMs) {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(url).openConnection();
+            c.setConnectTimeout(timeoutMs);
+            c.setReadTimeout(timeoutMs);
+            if (c.getResponseCode() >= 400) return "";
+            InputStream in = c.getInputStream();
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] b = new byte[1024];
+            int r;
+            while ((r = in.read(b)) > 0) bo.write(b, 0, r);
+            in.close();
+            return bo.toString("UTF-8");
+        } catch (Exception e) {
+            return "";
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+
+    /** 自动探测 FongMi 本地服务端口（9978-9998）。 */
+    private static int cachedPort = 0;
+    private static long cachedAt = 0;
+
+    static int port(Context ctx, SharedPreferences p) {
+        String fixed = p.getString("fongmi", "").trim();
+        if (!fixed.isEmpty()) {
+            try {
+                return Integer.parseInt(fixed);
+            } catch (Exception ignored) {
+            }
+        }
+        long now = System.currentTimeMillis();
+        if (cachedPort > 0 && now - cachedAt < 60000 && probe(port0(cachedPort))) return cachedPort;
+        for (int pt = 9978; pt < 9999; pt++) {
+            if (probe(port0(pt))) {
+                cachedPort = pt;
+                cachedAt = now;
+                return pt;
+            }
+        }
+        cachedPort = 0;
+        return 0;
+    }
+
+    private static String port0(int pt) {
+        return "http://127.0.0.1:" + pt;
+    }
+
+    private static boolean probe(String base) {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(base + "/device").openConnection();
+            c.setConnectTimeout(120);
+            c.setReadTimeout(120);
+            int code = c.getResponseCode();
+            return code >= 200 && code < 500;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    private static void control(int port, String type) {
+        get("http://127.0.0.1:" + port + "/action?do=control&type=" + type);
+    }
+
+    /** 直接推送可播放地址：FongMi 会把它交给播放器打开，绕开搜索结果点选。 */
+    private static void push(int port, String url) {
+        try {
+            get("http://127.0.0.1:" + port + "/action?do=push&url=" + URLEncoder.encode(url, "UTF-8"));
+        } catch (Exception e) {
+            log("推送失败: " + e);
+        }
+    }
+
+
+    /**
+     * FongMi 自带投屏协议：/action?do=cast
+     * config 指向已配置的采集站（type=0 点播），history 指定剧集与集数。
+     * FongMi 会自己拉详情、选集、起播并接管后续的一切（自动下一集 / 进度保存）。
+     */
+    private static void cast(int port, String configUrl, String siteKey, String vodId,
+                             String title, String epLabel, String flag) {
+        HttpURLConnection c = null;
+        try {
+            JSONObject cfg = new JSONObject();
+            cfg.put("type", 0);
+            cfg.put("url", configUrl);
+
+            JSONObject dev = new JSONObject();
+            dev.put("name", "语音遥控");
+
+            JSONObject his = new JSONObject();
+            his.put("key", siteKey + "@@@" + vodId + "@@@0");
+            his.put("cid", 0);
+            his.put("vodName", title);
+            his.put("vodFlag", flag);
+            his.put("vodRemarks", epLabel);
+            his.put("revSort", false);
+            his.put("revPlay", false);
+            his.put("createTime", System.currentTimeMillis());
+            his.put("position", -1);
+            his.put("duration", -1);
+            his.put("opening", -1);
+            his.put("ending", -1);
+            his.put("speed", 1.0);
+            his.put("scale", -1);
+
+            String qs = "do=cast"
+                    + "&config=" + URLEncoder.encode(cfg.toString(), "UTF-8")
+                    + "&device=" + URLEncoder.encode(dev.toString(), "UTF-8")
+                    + "&history=" + URLEncoder.encode(his.toString(), "UTF-8");
+
+            c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/action?" + qs).openConnection();
+            c.setConnectTimeout(2000);
+            c.setReadTimeout(4000);
+            int code = c.getResponseCode();
+            InputStream in = c.getInputStream();
+            byte[] b = new byte[256];
+            while (in.read(b) > 0) {
+                // drain
+            }
+            in.close();
+            Log.i(TAG, "cast " + title + " -> " + code);
+        } catch (Exception e) {
+            log("投屏失败: " + e);
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /** 注入遥控按键：FongMi 的 /remote/key 只接受 POST，press 动作无需 id。 */
+    private static void key(int port, String name) {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/remote/key").openConnection();
+            c.setConnectTimeout(1500);
+            c.setReadTimeout(2500);
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+            OutputStream os = c.getOutputStream();
+            os.write(("key=" + name).getBytes("UTF-8"));
+            os.flush();
+            os.close();
+            int code = c.getResponseCode();
+            Log.i(TAG, "key " + name + " -> " + code);
+        } catch (Exception e) {
+            log("按键失败: " + e);
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    private static void openFongMi(Context ctx, int port) {
+        try {
+            Intent i = ctx.getPackageManager().getLaunchIntentForPackage("com.fongmi.android.tv");
+            if (i == null) {
+                log("未安装影视 App");
+                return;
+            }
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            ctx.startActivity(i);
+        } catch (Exception e) {
+            log("打开失败: " + e);
+        }
+    }
+
+    private static void get(String url) {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(url).openConnection();
+            c.setConnectTimeout(1500);
+            c.setReadTimeout(1500);
+            c.getResponseCode();
+            InputStream in = c.getInputStream();
+            byte[] b = new byte[256];
+            while (in.read(b) > 0) {
+                // 丢掉返回体，只关心是否执行
+            }
+            in.close();
+        } catch (Exception e) {
+            Log.w(TAG, "get fail " + url + " " + e);
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    static String post(String host, String path, byte[] body, String ctype) throws Exception {
+        return post(host, path, body, ctype, "");
+    }
+
+    static String post(String host, String path, byte[] body, String ctype, String tvState) throws Exception {
+        if (!host.startsWith("http")) host = "http://" + host;
+        HttpURLConnection c = (HttpURLConnection) new URL(host + path).openConnection();
+        c.setConnectTimeout(4000);
+        c.setReadTimeout(20000);
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", ctype);
+        if (tvState != null && !tvState.isEmpty()) c.setRequestProperty("X-TV-State", tvState);
+        OutputStream os = c.getOutputStream();
+        os.write(body);
+        os.flush();
+        os.close();
+        int code = c.getResponseCode();
+        InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        byte[] b = new byte[2048];
+        int r;
+        while ((r = in.read(b)) > 0) bo.write(b, 0, r);
+        in.close();
+        c.disconnect();
+        return bo.toString("UTF-8");
+    }
+
+    private static double rms(short[] buf, int n) {
+        double s = 0;
+        for (int i = 0; i < n; i++) {
+            double v = buf[i] / 32768.0;
+            s += v * v;
+        }
+        return Math.sqrt(s / Math.max(1, n));
+    }
+
+    private static byte[] toBytes(short[] buf, int n) {
+        byte[] out = new byte[n * 2];
+        for (int i = 0; i < n; i++) {
+            out[i * 2] = (byte) (buf[i] & 0xff);
+            out[i * 2 + 1] = (byte) ((buf[i] >> 8) & 0xff);
+        }
+        return out;
+    }
+
+    private static int pushRing(byte[] ring, int len, byte[] add) {
+        int cap = ring.length;
+        if (add.length >= cap) {
+            System.arraycopy(add, add.length - cap, ring, 0, cap);
+            return cap;
+        }
+        if (len + add.length <= cap) {
+            System.arraycopy(add, 0, ring, len, add.length);
+            return len + add.length;
+        }
+        int drop = len + add.length - cap;
+        System.arraycopy(ring, drop, ring, 0, len - drop);
+        System.arraycopy(add, 0, ring, len - drop, add.length);
+        return cap;
+    }
+
+    private static void sleep(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ignored) {
+        }
+    }
+}

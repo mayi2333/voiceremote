@@ -1,0 +1,39 @@
+# 构建产物
+android/build/
+dist/
+*.apk
+*.idsig
+*.jar
+*.class
+*.dex
+
+# 本地工具链（体积大，不进仓库）
+tools/jdk_tmp/
+tools/sdk/
+tools/sherpa/
+tools/kt/
+tools/vosk/
+tools/fongmi/
+*.zip
+tools/*.log
+
+# 密钥与签名
+*.keystore
+*.jks
+*.pem
+local.properties
+
+# 运行时数据
+server/data/
+*.jsonl
+
+# IDE / 系统
+.idea/
+.vscode/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+
+# 工作区私有
+.workbuddy/
