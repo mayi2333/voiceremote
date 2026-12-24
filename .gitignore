@@ -37,3 +37,9 @@ Thumbs.db
 
 # 工作区私有
 .workbuddy/
+
+# KWS 原生库与模型（约 40MB，构建时按 README 说明获取）
+android/jni/
+android/assets/kws/*.onnx
+android/assets/kws/tokens.txt
+tools/kws/
