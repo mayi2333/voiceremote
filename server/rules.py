@@ -1,28 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-老人电视语音遥控 —— 规则与数据层（可在服务端热改，无需重装 APK）
+老人电视语音遥控 —— 规则与数据层（服务端热改，无需重装 APK）
 
-设计原则：APK 是"哑执行器"，只认 6 种原语：
-    cast     —— 让 FongMi 用自己的剧集链播放（自动下一集/历史续播全原生）
-    push     —— 直接推一个可播放地址
-    control  —— play/pause/next/prev/stop
-    key      —— 遥控按键 up/down/left/right/ok/back
-    open     —— 打开 FongMi
-    toast    —— 只播报不动作
+APK 是"哑执行器"，只认 6 种原语：
+    cast / push / control / key / open / volume
 
-本文件里的任何内容改动，只需重启容器（或调 /reload），APK 不用动。
+本文件任何改动，/reload 即生效，APK 不用动。
 """
 import json
 import os
 import re
+import time
 
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 CONF_PATH = os.path.join(DATA_DIR, "rules.json")
 
 # ---------------------------------------------------------------- 默认配置
 DEFAULTS = {
-    # 语音指令 -> 意图。key 是标准说法，value 是意图名
     "commands": {
         "next": ["下一集", "下集", "下一个", "下一期", "下一个视频", "下一部", "换下一集"],
         "prev": ["上一集", "上集", "上一个", "上一期", "回上一集"],
@@ -37,8 +32,10 @@ DEFAULTS = {
         "next_channel": ["换台", "换个台", "下一个台", "下个台", "换频道", "换个频道", "换一个台"],
         "back": ["返回", "退出", "退出去", "回去", "退一下"],
         "home": ["回主页", "主页", "首页", "回桌面", "桌面", "回首页"],
+        # 叫错了 / 不想看了：只应一声，画面不动
+        "dismiss": ["没事了", "没事", "算了", "不用了", "不要了", "取消", "退出吧",
+                    "好了好了", "行了", "知道了", "莫搞了", "不看了", "关了吧", "没得事"],
     },
-    # 方言/口音纠错：识别结果里出现的错词 -> 正确说法（整句替换后再匹配）
     "corrections": {
         "吓一集": "下一集",
         "吓级": "下一集",
@@ -65,7 +62,6 @@ DEFAULTS = {
         "湖北台": "湖北卫视",
         "湖北省台": "湖北卫视",
     },
-    # 频道别名 -> 标准频道名（对应 channels_local.txt）
     "channel_alias": {
         "央视一台": "CCTV-1",
         "央视1台": "CCTV-1",
@@ -77,10 +73,19 @@ DEFAULTS = {
         "体育频道": "CCTV-5",
         "湖北": "湖北卫视",
     },
-    # 唤醒词：留空=完全免唤醒（推荐老人用）；填了就必须先说这个词
-    "wake_word": "",
 
-    # 播报语，可改
+    # ------------------------------------------------------------ 唤醒
+    # 叠词，跟"小度小度"同构：喊起来顺口，且只认句首，不会因别的话里带字而误触发
+    "wake_word": "小盒小盒",
+    # 识别偏差 / 只说一半，都算唤醒（ASR 对生造叠词不稳定，必须给变体）
+    "wake_variants": ["小盒", "小何小何", "小何", "小禾小禾", "小禾",
+                      "小鹤小鹤", "小鹤", "小和", "小贺"],
+    # 唤醒应答（像小度的"哎"）；留空则不出声
+    "wake_ack": "哎",
+    # 唤醒后这段时间内不用再喊（毫秒）
+    "wake_window_ms": 9000,
+
+    # ------------------------------------------------------------ 播报语
     "replies": {
         "play": "好的", "pause": "暂停了", "next": "下一集", "prev": "上一集",
         "volume_up": "大声了", "volume_down": "小声了", "mute": "静音了",
@@ -90,10 +95,24 @@ DEFAULTS = {
         "resume_live": "继续",
         "resume_last": "继续上次看的",
         "resume_empty": "还没有看过的节目",
+
+        # 唤醒与收起
+        "wake_ack": "哎",
+        "wake_only": "我在",
+        "dismiss": "好",
+        "no_wake": "",
+
+        # 异常播报
+        "net_slow": "网络有点慢，再说一遍",
+        "net_down": "网络好像断了，等一下再喊",
+        "server_err": "服务出了点问题，等一下再喊",
+        "asr_empty": "没听清，再说一遍",
+        "fongmi_missing": "播放软件没开，我先开一下",
     },
 }
 
 _cache = {"mtime": 0, "cfg": None}
+_wake_state = {}
 
 
 def load():
@@ -146,24 +165,6 @@ def reply(key):
     return (load().get("replies") or {}).get(key, "")
 
 
-def wake_word():
-    return (load().get("wake_word") or "").strip()
-
-
-def strip_wake(text):
-    """
-    返回 (剩余文本, 是否通过唤醒检查)。
-    wake_word 为空时永远通过（免唤醒）。
-    """
-    w = wake_word()
-    if not w:
-        return text, True
-    t = (text or "").strip()
-    if w in t:
-        return t.replace(w, "", 1).strip(), True
-    return t, False
-
-
 def command_phrases():
     cfg = load()
     return [(a, p) for a, ps in (cfg.get("commands") or {}).items() for p in ps]
@@ -172,6 +173,65 @@ def command_phrases():
 def channel_alias(name):
     cfg = load()
     return (cfg.get("channel_alias") or {}).get(name, name)
+
+
+# ---------------------------------------------------------------- 唤醒判定
+_PUNC = re.compile(r"[\s，。、？！,.?!~…\-—_:：;；\"'“”‘’()（）\[\]【】]+")
+
+
+def _flat(s):
+    return _PUNC.sub("", s or "")
+
+
+def wake_word():
+    return (load().get("wake_word") or "").strip()
+
+
+def wake_ack():
+    return (load().get("wake_ack") or "").strip()
+
+
+def _variants(cfg):
+    items = [cfg.get("wake_word") or ""] + list(cfg.get("wake_variants") or [])
+    seen, out = set(), []
+    for v in items:
+        v = (v or "").strip()
+        if v and v not in seen:
+            seen.add(v)
+            out.append(v)
+    out.sort(key=len, reverse=True)  # 长词优先，避免"小盒小盒"被"小盒"截断
+    return out
+
+
+def strip_wake(text, client=None):
+    """
+    返回 (剩余文本, 是否通过唤醒, 是否本次刚唤醒)。
+
+    - wake_word 为空：永远通过（完全免唤醒）
+    - 有唤醒词：只认【句首】，不做全文子串匹配 —— 这是"没歧义"的关键
+    - 刚唤醒后 wake_window_ms 内，后续指令不用再喊
+    """
+    cfg = load()
+    word = (cfg.get("wake_word") or "").strip()
+    t = (text or "").strip()
+    if not word:
+        return t, True, False
+
+    flat = _flat(t)
+    for v in _variants(cfg):
+        fv = _flat(v)
+        if not fv or not flat.startswith(fv):
+            continue
+        idx = t.find(v)
+        rest = (t[:idx] + t[idx + len(v):]).strip() if idx >= 0 else flat[len(fv):]
+        if client:
+            _wake_state[client] = time.time()
+        return rest, True, True
+
+    win = float(cfg.get("wake_window_ms") or 0) / 1000.0
+    if client and win > 0 and (time.time() - _wake_state.get(client, 0)) < win:
+        return t, True, False
+    return t, False, False
 
 
 def _n(x):
@@ -183,10 +243,7 @@ def _n(x):
 
 
 def steps_for(r):
-    """
-    把解析结果编译成 APK 可执行的命令序列。
-    APK 只按顺序执行，不需要知道业务含义。
-    """
+    """把解析结果编译成 APK 可执行的命令序列。"""
     a = r.get("action")
     if a in ("play", "pause", "next", "prev"):
         return [{"op": "control", "type": a}]
@@ -200,11 +257,10 @@ def steps_for(r):
         return [{"op": "home"}]
     if a == "back":
         return [{"op": "back"}]
+    if a in ("dismiss", "wake_only", "none"):
+        return [{"op": "none"}]  # 只出声，不动画面
     if a == "live_channel" and r.get("url"):
-        return [
-            {"op": "open"},
-            {"op": "push", "url": r["url"], "wait": 350},
-        ]
+        return [{"op": "open"}, {"op": "push", "url": r["url"], "wait": 350}]
     if a == "search_vod" and r.get("vod_id") and r.get("site"):
         return [{
             "op": "cast",

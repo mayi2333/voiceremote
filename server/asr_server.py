@@ -200,7 +200,7 @@ LLM_SYS = (
     "你会同时看到「电视当前状态」和「用户原话」，必须结合状态判断真实意图。"
     "只输出一个JSON对象，不要解释，不要代码块。"
     "action 只能是: play,pause,next,prev,volume_up,volume_down,mute,open_live,next_channel,"
-    "live_channel,search_vod,resume_last,back,home,none。"
+    "live_channel,search_vod,resume_last,dismiss,back,home,none。"
     "关键区分（必须按状态判断，不要猜）："
     "- play：继续播当前这个节目。当状态里 now_playing 非空（有在播或暂停中的内容）时用它。"
     "- resume_last：当前没有任何在播内容，用户想接着上次看的节目往下看。"
@@ -246,13 +246,21 @@ def llm_intent(text, ctx=None):
         return None
 
 
-def intent(text, ctx=None):
-    raw, woke = rules.strip_wake(clean_text(text))
+def intent(text, ctx=None, client=None):
+    raw, woke, just = rules.strip_wake(clean_text(text), client)
     if not woke:
-        return {"action": "none", "target": "", "reply": "", "via": "no-wake", "conf": 0.0}
+        # 没喊唤醒词：不出声、不动画面，只记一条低频日志
+        return {"action": "none", "target": "", "reply": "", "via": "no-wake",
+                "conf": 0.0, "woke": False}
+    if just and not raw:
+        # 只喊了唤醒词：像小度一样应一声，不做任何动作
+        return {"action": "wake_only", "target": "",
+                "reply": rules.wake_ack() or rules.reply("wake_only"),
+                "via": "wake", "conf": 1.0, "woke": True}
     raw = rules.apply_corrections(raw)
     if not raw:
-        return {"action": "none", "target": "", "reply": "", "via": "empty", "conf": 0.0}
+        return {"action": "none", "target": "", "reply": rules.reply("asr_empty"),
+                "via": "empty", "conf": 0.0, "woke": True}
 
     raw = rules.channel_alias(raw)
 
@@ -580,44 +588,93 @@ SITE_NAMES = {
 # FongMi / TVBox 配置：type=3 为 CMS 采集站，搜索、剧集列表、自动下一集、历史续播全部由 FongMi 原生负责
 # ---------------------------------------------------------------- 对话日志（供后续调优）
 LOG_PATH = os.path.join(DATA_DIR, "voice_log.jsonl")
-LOG_MAX = 2 * 1024 * 1024  # 超过 2MB 滚动，避免撑爆小机器磁盘
+STAT_PATH = os.path.join(DATA_DIR, "stats.json")
+LOG_MAX = 512 * 1024   # 512KB 上限，超出滚动
+LOG_KEEP = 800         # 滚动后最多保留条数
 _log_lock = threading.Lock()
+
+# 只有这些情况值得留档：没听懂、没找到、没唤醒。成功的不落盘，只计数
+BAD_ACTIONS = {"none", None}
+BAD_VIA = {"none", "empty", "no-wake"}
+
+
+def _bump_stats(r):
+    """极小的计数器，替代保留全部日志。"""
+    try:
+        st = {}
+        if os.path.exists(STAT_PATH):
+            with open(STAT_PATH, encoding="utf-8") as f:
+                st = json.load(f) or {}
+        st["total"] = int(st.get("total", 0)) + 1
+        a = r.get("action") or "none"
+        by = st.setdefault("by_action", {})
+        by[a] = int(by.get(a, 0)) + 1
+        if a == "none":
+            st["bad"] = int(st.get("bad", 0)) + 1
+        st["ts"] = int(time.time())
+        with open(STAT_PATH, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _trim(path):
+    """超限时只保留最后 LOG_KEEP 行，避免无限增长。"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = [ln for ln in f if ln.strip()]
+        if len(lines) > LOG_KEEP:
+            with open(path, "w", encoding="utf-8") as f:
+                f.writelines(lines[-LOG_KEEP:])
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def log_turn(text, r, ctx=None, extra=None):
-    """每次识别都落一条，重点保留没听懂/没找到的，用来调纠错词和搜片。"""
+    """只记录需要调优的样本；成功的靠 stats.json 计数。"""
+    _bump_stats(r)
+    a = r.get("action")
+    via = r.get("via") or ""
+    if a not in BAD_ACTIONS and via not in BAD_VIA and a != "wake_only":
+        return
     try:
         rec = {
             "ts": int(time.time()),
-            "text": text,
-            "action": r.get("action"),
-            "target": r.get("target", ""),
-            "site": r.get("site", ""),
-            "title": r.get("title", ""),
-            "ep": r.get("ep_label", ""),
-            "via": r.get("via", ""),
+            "text": text or "",
+            "action": a,
+            "via": via,
             "conf": r.get("conf", 0),
             "ms": r.get("ms", 0),
         }
+        if r.get("target"):
+            rec["target"] = r.get("target")
         if ctx:
             np = ctx.get("now_playing") or {}
             lw = ctx.get("last_watch") or {}
-            rec["now"] = np.get("title", "")
-            rec["last"] = lw.get("title", "")
+            if np.get("title"):
+                rec["now"] = np["title"]
+            if lw.get("title"):
+                rec["last"] = lw["title"]
         if extra:
             rec.update(extra)
-        line = json.dumps(rec, ensure_ascii=False)
         with _log_lock:
             os.makedirs(DATA_DIR, exist_ok=True)
             if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > LOG_MAX:
-                try:
-                    os.replace(LOG_PATH, LOG_PATH + ".1")
-                except Exception:  # noqa: BLE001
-                    pass
+                _trim(LOG_PATH)
             with open(LOG_PATH, "a", encoding="utf-8") as f:
-                f.write(line + "\n")
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception as e:  # noqa: BLE001
         print("[log] err %r" % (e,), flush=True)
+
+
+def _read_stats():
+    try:
+        with open(STAT_PATH, encoding="utf-8") as f:
+            st = json.load(f) or {}
+        return {"total": st.get("total", 0), "bad": st.get("bad", 0),
+                "by_action": st.get("by_action", {})}
+    except Exception:  # noqa: BLE001
+        return {"total": 0, "bad": 0, "by_action": {}}
 
 
 def read_log(n=50, bad_only=False):
@@ -738,6 +795,19 @@ TVBOX_JSON = {
 class H(BaseHTTPRequestHandler):
     server_version = "VoiceRemote/1.1"
 
+    def _client_id(self):
+        """同一台设备用同一个 id，唤醒后的免喊窗口才生效。"""
+        cid = self.headers.get("X-Client-Id")
+        if cid:
+            return cid.strip()[:64]
+        return (self.client_address[0] if self.client_address else "lan")
+
+    def _speak_error(self, key, exc=None):
+        if exc is not None:
+            print("[err] %s %r" % (key, exc), flush=True)
+        return {"action": "none", "target": "", "via": "error",
+                "reply": rules.reply(key), "steps": [{"op": "none"}], "conf": 0.0}
+
     def log_message(self, fmt, *args):  # noqa: A003
         print("[http] " + fmt % args, flush=True)
 
@@ -770,8 +840,15 @@ class H(BaseHTTPRequestHandler):
                                "llm": bool(LLM_KEY), "channels": len(_channels["list"]),
                                "live": _live_state.get("name"),
                                "wake_word": rules.wake_word(),
+                               "wake_ack": rules.wake_ack(),
                                "last_watch": (last_watch() or {}).get("title", ""),
+                               "stats": _read_stats(),
                                "uptime": int(time.time() - START)})
+        if u.path == "/phrases":
+            # APK 缓存这份话术；网络断了就拿不到服务端时用它兜底播报
+            keys = ("net_slow", "net_down", "server_err", "asr_empty",
+                    "fongmi_missing", "wake_ack", "wake_only", "dismiss")
+            return self._send({k: rules.reply(k) for k in keys})
         if u.path == "/channels":
             return self._send(load_channels())
         if u.path == "/channel":
@@ -791,7 +868,8 @@ class H(BaseHTTPRequestHandler):
                 lines.append(it["url"])
             return self._send("\n".join(lines), ctype="audio/x-mpegurl")
         if u.path == "/intent":
-            r = resolve(intent(q.get("text", [""])[0]))
+            cli = self._client_id()
+            r = resolve(intent(q.get("text", [""])[0], None, cli))
             r["config_url"] = "http://%s/tvbox.json" % host
             r["steps"] = steps(r)
             return self._send(r)
@@ -827,7 +905,7 @@ class H(BaseHTTPRequestHandler):
                 j = {}
             ctx = build_ctx(j.get("state"), self.headers.get("X-TV-State"))
             t0 = time.time()
-            r = resolve(intent(j.get("text", ""), ctx))
+            r = resolve(intent(j.get("text", ""), ctx, self._client_id()))
             r["ms"] = int((time.time() - t0) * 1000)
             host = self.headers.get("Host") or "127.0.0.1:%d" % PORT
             r["config_url"] = "http://%s/tvbox.json" % host
@@ -837,17 +915,35 @@ class H(BaseHTTPRequestHandler):
         if u.path in ("/asr", "/voice"):
             t0 = time.time()
             if not body:
-                return self._send({"err": "empty"}, 400)
+                return self._send({"err": "empty", "action": "none",
+                                   "reply": rules.reply("asr_empty"), "steps": [{"op": "none"}]}, 200)
             try:
                 audio = decode_audio(body)
             except Exception as e:  # noqa: BLE001
-                return self._send({"err": "decode %r" % (e,)}, 400)
+                print("[voice] decode err %r" % (e,), flush=True)
+                return self._send({"err": "decode", "action": "none",
+                                   "reply": rules.reply("asr_empty"),
+                                   "steps": [{"op": "none"}]}, 200)
             dur = audio.size / float(SR)
+            if dur > 15:
+                audio = audio[:int(SR * 15)]
+                dur = 15.0
             t1 = time.time()
-            text = asr(audio)
+            try:
+                text = asr(audio)
+            except Exception as e:  # noqa: BLE001
+                print("[voice] asr err %r" % (e,), flush=True)
+                return self._send({"err": "asr", "action": "none",
+                                   "reply": rules.reply("server_err"),
+                                   "steps": [{"op": "none"}]}, 200)
             t2 = time.time()
             ctx = build_ctx(None, self.headers.get("X-TV-State"))
-            r = resolve(intent(text, ctx))
+            try:
+                r = resolve(intent(text, ctx, self._client_id()))
+            except Exception as e:  # noqa: BLE001
+                print("[voice] intent err %r" % (e,), flush=True)
+                r = {"action": "none", "target": "", "via": "error",
+                     "reply": rules.reply("server_err"), "conf": 0.0}
             t3 = time.time()
             host = self.headers.get("Host") or "127.0.0.1:%d" % PORT
             r["config_url"] = "http://%s/tvbox.json" % host

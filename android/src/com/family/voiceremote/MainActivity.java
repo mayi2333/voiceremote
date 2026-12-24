@@ -27,6 +27,7 @@ public class MainActivity extends Activity {
     private TextView statusView;
     private TextView logView;
     private Button toggle;
+    private Button overlayBtn;
     private SharedPreferences sp;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
@@ -79,6 +80,20 @@ public class MainActivity extends Activity {
             }
         });
         root.addView(toggle, lp);
+
+        overlayBtn = new Button(this);
+        overlayBtn.setText("开启对话气泡（悬浮窗权限）");
+        overlayBtn.setTextSize(14);
+        LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, (int) (48 * d));
+        olp.topMargin = (int) (8 * d);
+        overlayBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openOverlaySetting();
+            }
+        });
+        root.addView(overlayBtn, olp);
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -138,6 +153,11 @@ public class MainActivity extends Activity {
             statusView.setText(VoiceService.STATUS);
             logView.setText(VoiceService.LOG);
             toggle.setText(VoiceService.RUNNING ? "停止" : "开始免唤醒");
+            if (overlayBtn != null) {
+                boolean ok = Build.VERSION.SDK_INT < 23
+                        || android.provider.Settings.canDrawOverlays(MainActivity.this);
+                overlayBtn.setText(ok ? "对话气泡：已开启" : "开启对话气泡（悬浮窗权限）");
+            }
             ui.postDelayed(this, 600);
         }
     };
@@ -162,6 +182,22 @@ public class MainActivity extends Activity {
         Intent i = new Intent(this, VoiceService.class);
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
         else startService(i);
+    }
+
+    /** 跳系统设置页申请"显示在其他应用上层"。 */
+    private void openOverlaySetting() {
+        try {
+            if (Build.VERSION.SDK_INT >= 23
+                    && !android.provider.Settings.canDrawOverlays(this)) {
+                Intent i = new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        android.net.Uri.parse("package:" + getPackageName()));
+                startActivity(i);
+                return;
+            }
+            statusView.setText("对话气泡已就绪");
+        } catch (Exception e) {
+            statusView.setText("无法打开悬浮窗设置: " + e);
+        }
     }
 
     private boolean hasAudio() {

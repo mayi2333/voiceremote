@@ -14,6 +14,7 @@ import android.media.AudioRecord;
 import android.media.MediaRecorder;
 import android.os.Build;
 import android.os.IBinder;
+import android.provider.Settings;
 import android.speech.tts.TextToSpeech;
 import android.util.Log;
 
@@ -51,6 +52,7 @@ public class VoiceService extends Service {
     public static volatile boolean RUNNING = false;
     public static volatile String STATUS = "未启动";
     public static volatile String LOG = "";
+    static volatile String CLIENT_ID = "";
 
     private volatile boolean stop = false;
     private Thread worker;
@@ -138,6 +140,11 @@ public class VoiceService extends Service {
         acquireCpuLock();
         RUNNING = true;
         stop = false;
+        try {
+            CLIENT_ID = Settings.Secure.getString(getContentResolver(), Settings.Secure.ANDROID_ID);
+        } catch (Exception ignored) {
+        }
+        if (CLIENT_ID == null || CLIENT_ID.isEmpty()) CLIENT_ID = "tv";
         STATUS = "启动中…";
         log("服务启动");
         worker = new Thread(new Runnable() {
@@ -314,18 +321,72 @@ public class VoiceService extends Service {
         // 把电视当前状态一并上报：模型据此判断"继续播放"等有歧义的说法
         String state = fp > 0 ? tvState(fp) : "";
         long t0 = System.currentTimeMillis();
-        String resp = post(host, "/voice", pcm, "application/octet-stream", state);
-        JSONObject j = new JSONObject(resp);
-        String text = j.optString("text", "");
-        String action = j.optString("action", "none");
-        long cost = System.currentTimeMillis() - t0;
-        if (text.isEmpty()) {
-            log("没听清（" + cost + "ms）");
+        STATUS = "识别中…";
+        Overlay.show(this, "正在听…", "");
+
+        String resp;
+        try {
+            resp = post(host, "/voice", pcm, "application/octet-stream", state);
+        } catch (java.net.SocketTimeoutException te) {
+            log("服务端超时");
+            speakFail("网络有点慢，再说一遍", "响应超时", host);
+            return;
+        } catch (Exception e) {
+            log("连不上服务端: " + e);
+            speakFail("网络好像断了，等一下再喊", "连不上服务器", host);
             return;
         }
+
+        JSONObject j;
+        try {
+            j = new JSONObject(resp);
+        } catch (Exception e) {
+            log("返回格式异常: " + resp);
+            speakFail("服务出了点问题，等一下再喊", "返回格式异常", host);
+            return;
+        }
+
+        String text = j.optString("text", "");
+        String action = j.optString("action", "none");
+        String reply = j.optString("reply", "");
+        long cost = System.currentTimeMillis() - t0;
         log("听: " + text + " -> " + action + "（" + cost + "ms）");
-        if ("none".equals(action)) return;
+
+        if (text.isEmpty()) {
+            speakFail(reply.isEmpty() ? "没听清，再说一遍" : reply, "没识别到内容", "");
+            return;
+        }
+
+        // 纯播报类：只出声 + 弹层，不动画面（也不需要 FongMi 在跑）
+        if ("wake_only".equals(action)) {
+            Overlay.show(this, reply.isEmpty() ? "我在" : reply, "请说指令");
+            speak(reply);
+            return;
+        }
+        if ("dismiss".equals(action)) {
+            Overlay.show(this, reply.isEmpty() ? "好" : reply, text);
+            speak(reply);
+            return;
+        }
+        if ("none".equals(action)) {
+            if (!reply.isEmpty()) {
+                Overlay.show(this, reply, text);
+                speak(reply);
+            } else {
+                Overlay.dismiss();
+            }
+            return;
+        }
+
+        Overlay.show(this, reply.isEmpty() ? text : reply, text);
         exec(this, j, sp);
+    }
+
+    /** 异常时既出声又弹层，让老人知道发生了什么。 */
+    private void speakFail(String say, String sub, String detail) {
+        STATUS = "监听中（免唤醒）";
+        Overlay.show(this, say, detail == null || detail.isEmpty() ? sub : detail);
+        speak(say);
     }
 
     /**
@@ -339,6 +400,11 @@ public class VoiceService extends Service {
         JSONArray steps = j.optJSONArray("steps");
         if (port <= 0) {
             log("找不到 FongMi，请先打开影视 App");
+            if (ctx instanceof VoiceService) {
+                ((VoiceService) ctx).speak("播放软件没开，我先开一下");
+                Overlay.show(ctx, "播放软件没开", "正在打开影视");
+            }
+            openFongMi(ctx, 0);
             return;
         }
         AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
@@ -651,6 +717,7 @@ public class VoiceService extends Service {
         c.setDoOutput(true);
         c.setRequestProperty("Content-Type", ctype);
         if (tvState != null && !tvState.isEmpty()) c.setRequestProperty("X-TV-State", tvState);
+        if (CLIENT_ID != null && !CLIENT_ID.isEmpty()) c.setRequestProperty("X-Client-Id", CLIENT_ID);
         OutputStream os = c.getOutputStream();
         os.write(body);
         os.flush();
