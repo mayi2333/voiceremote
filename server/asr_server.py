@@ -246,8 +246,12 @@ def llm_intent(text, ctx=None):
         return None
 
 
-def intent(text, ctx=None, client=None):
-    raw, woke, just = rules.strip_wake(clean_text(text), client)
+def intent(text, ctx=None, client=None, skip_wake=False):
+    if skip_wake:
+        # 端上 KWS 已确认唤醒，音频里本来就听不到唤醒词，不能再要求前缀
+        raw, woke, just = clean_text(text), True, False
+    else:
+        raw, woke, just = rules.strip_wake(clean_text(text), client)
     if not woke:
         # 没喊唤醒词：不出声、不动画面，只记一条低频日志
         return {"action": "none", "target": "", "reply": "", "via": "no-wake",
@@ -897,7 +901,8 @@ class H(BaseHTTPRequestHandler):
             return self._send("\n".join(lines), ctype="audio/x-mpegurl")
         if u.path == "/intent":
             cli = self._client_id()
-            r = resolve(intent(q.get("text", [""])[0], None, cli))
+            woke_hdr = (self.headers.get("X-Wake") or "").strip() == "1"
+            r = resolve(intent(q.get("text", [""])[0], None, cli, woke_hdr))
             r["config_url"] = "http://%s/tvbox.json" % host
             r["steps"] = steps(r)
             return self._send(r)
@@ -933,7 +938,8 @@ class H(BaseHTTPRequestHandler):
                 j = {}
             ctx = build_ctx(j.get("state"), self.headers.get("X-TV-State"))
             t0 = time.time()
-            r = resolve(intent(j.get("text", ""), ctx, self._client_id()))
+            woke_hdr = (self.headers.get("X-Wake") or "").strip() == "1"
+            r = resolve(intent(j.get("text", ""), ctx, self._client_id(), woke_hdr))
             r["ms"] = int((time.time() - t0) * 1000)
             host = self.headers.get("Host") or "127.0.0.1:%d" % PORT
             r["config_url"] = "http://%s/tvbox.json" % host
@@ -967,7 +973,8 @@ class H(BaseHTTPRequestHandler):
             t2 = time.time()
             ctx = build_ctx(None, self.headers.get("X-TV-State"))
             try:
-                r = resolve(intent(text, ctx, self._client_id()))
+                woke_hdr = (self.headers.get("X-Wake") or "").strip() == "1"
+                r = resolve(intent(text, ctx, self._client_id(), woke_hdr))
             except Exception as e:  # noqa: BLE001
                 print("[voice] intent err %r" % (e,), flush=True)
                 r = {"action": "none", "target": "", "via": "error",
