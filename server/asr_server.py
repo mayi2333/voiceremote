@@ -249,7 +249,13 @@ def llm_intent(text, ctx=None):
 def intent(text, ctx=None, client=None, skip_wake=False):
     if skip_wake:
         # 端上 KWS 已确认唤醒，音频里本来就听不到唤醒词，不能再要求前缀
-        raw, woke, just = clean_text(text), True, False
+        raw = clean_text(text)
+        if rules.is_wake_only(raw):
+            # 只喊了唤醒词：应一声，不做任何动作
+            return {"action": "wake_only", "target": "",
+                    "reply": rules.wake_ack() or rules.reply("wake_only"),
+                    "via": "wake", "conf": 1.0, "woke": True}
+        woke, just = True, False
     else:
         raw, woke, just = rules.strip_wake(clean_text(text), client)
     if not woke:
