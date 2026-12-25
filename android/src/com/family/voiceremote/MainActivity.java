@@ -32,6 +32,7 @@ public class MainActivity extends Activity {
     private String logShown = "";
     private Button overlayBtn;
     private Button diagBtn;
+    private Button guardBtn;
     private SharedPreferences sp;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
@@ -154,6 +155,13 @@ public class MainActivity extends Activity {
                 VoiceService.testText(MainActivity.this, "看中央一台");
             }
         });
+        guardBtn = addButton(row3, "常驻守护", d);
+        guardBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openGuardSetting();
+            }
+        });
         root.addView(row3);
 
         root.addView(label("最近动作（长按可复制）", d));
@@ -234,6 +242,9 @@ public class MainActivity extends Activity {
             if (diagBtn != null && diagBtn.isEnabled()) {
                 diagBtn.setText("上传日志");
             }
+            if (guardBtn != null) {
+                guardBtn.setText(GuardService.enabled(MainActivity.this) ? "守护已开" : "常驻守护");
+            }
             ui.postDelayed(this, 600);
         }
     };
@@ -264,6 +275,7 @@ public class MainActivity extends Activity {
         }
         sp.edit().putBoolean("enabled", true).putBoolean("autostart", true).apply();
         WatchdogReceiver.schedule(this);
+        KeepJobService.schedule(this);
         Intent i = new Intent(this, VoiceService.class);
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
         else startService(i);
@@ -286,6 +298,46 @@ public class MainActivity extends Activity {
     }
 
     /**
+     * 常驻守护：清后台之后系统会自动重绑无障碍/通知守护服务，借它们把语音服务拉回来。
+     * 一次开启，以后不用管。
+     */
+    private void openGuardSetting() {
+        try {
+            if (!GuardService.enabled(this)) {
+                Intent i = new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+                statusView.setText("请找到「语音遥控守护」并打开，然后返回");
+                return;
+            }
+            if (!notifyAccessEnabled()) {
+                try {
+                    Intent i = new Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS");
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(i);
+                    statusView.setText("再打开「语音遥控通知守护」（可选，多一条恢复路径）");
+                    return;
+                } catch (Throwable ignored) {
+                }
+            }
+            statusView.setText("常驻守护已开启（清后台会自动恢复）");
+        } catch (Exception e) {
+            statusView.setText("无法打开设置: " + e);
+        }
+    }
+
+    /** 通知监听权限是否已开（读系统设置项）。 */
+    private boolean notifyAccessEnabled() {
+        try {
+            String s = android.provider.Settings.Secure.getString(
+                    getContentResolver(), "enabled_notification_listeners");
+            return s != null && s.contains(getPackageName());
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /**
      * 一键授权：把四个必须的权限/设置串起来，老人只需一路点“允许”。
      * 1) 录音 + 通知（系统弹窗）2) 悬浮窗 3) 电池优化白名单
      */
@@ -303,7 +355,7 @@ public class MainActivity extends Activity {
         permTries = 0;
         overlayTries = 0;
         batteryTries = 0;
-        sp.edit().putBoolean("autostart_shown", false).apply();
+        sp.edit().putBoolean("autostart_shown", false).putBoolean("guard_tried", false).apply();
         authChain = CHAIN_PERM;
         nextInChain();
     }
@@ -379,6 +431,12 @@ public class MainActivity extends Activity {
             authChain = CHAIN_AUTOSTART;
             openAutoStartSettings();
             statusView.setText("请把「自启动 / 后台运行」也打开，然后返回");
+            return;
+        }
+        // 5) 常驻守护（无障碍）：清后台后系统自动重绑它，借它把语音服务拉回来
+        if (!GuardService.enabled(this) && !sp.getBoolean("guard_tried", false)) {
+            sp.edit().putBoolean("guard_tried", true).apply();
+            openGuardSetting();
             return;
         }
         authChain = CHAIN_NONE;
@@ -490,6 +548,25 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        // 回到 App 就顺手把服务拉起来：被清理后老人（或家里人）打开 App 看一眼，
+        // 语音服务就自动回来了，不用再找那个按钮点一下。
+        try {
+            if (sp.getBoolean("enabled", true) && sp.getBoolean("autostart", true)
+                    && hasAudio() && !VoiceService.alive()) {
+                ui.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!VoiceService.alive()) {
+                            VoiceService.log("回到前台：服务不在，自动拉起");
+                            VoiceService.kick(MainActivity.this);
+                            WatchdogReceiver.schedule(MainActivity.this);
+                            KeepJobService.schedule(MainActivity.this);
+                        }
+                    }
+                }, 800);
+            }
+        } catch (Throwable ignored) {
+        }
         if (authChain != CHAIN_NONE) {
             ui.postDelayed(new Runnable() {
                 @Override
