@@ -39,7 +39,7 @@ public class WatchdogReceiver extends BroadcastReceiver {
         if (!VoiceService.alive()) {
             try {
                 VoiceService.log("看门狗：服务不在了，拉起来");
-                VoiceService.kick(context);
+                VoiceService.kick(context, "看门狗");
             } catch (Throwable t) {
                 VoiceService.log("看门狗拉起失败: " + t);
             }
