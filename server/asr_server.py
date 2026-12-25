@@ -860,6 +860,79 @@ def _trim(path):
         pass
 
 
+# ---------------------------------------------------------------- 诊断日志
+# 只在端上按「上传运行日志」时才会有文件进来：最近 20 份、单份 256KB，
+# 平稳运行期不会自己产生，所以不会占盘。
+DIAG_DIR = os.path.join(DATA_DIR, "diag")
+DIAG_KEEP = 20
+DIAG_MAX = 256 * 1024
+
+
+def save_diag(client, payload):
+    os.makedirs(DIAG_DIR, exist_ok=True)
+    body = json.dumps(payload, ensure_ascii=False)
+    if len(body.encode("utf-8")) > DIAG_MAX:
+        payload["log"] = (payload.get("log") or "")[-6000:]
+        payload["truncated"] = True
+        body = json.dumps(payload, ensure_ascii=False)
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    safe = re.sub(r"[^\w.-]", "", client or "dev")[:32]
+    name = "%s_%s.json" % (ts, safe)
+    with open(os.path.join(DIAG_DIR, name), "w", encoding="utf-8") as f:
+        f.write(body)
+    try:
+        files = sorted(os.listdir(DIAG_DIR))
+        for old in files[:-DIAG_KEEP]:
+            os.remove(os.path.join(DIAG_DIR, old))
+    except Exception:  # noqa: BLE001
+        pass
+    return name
+
+
+def read_diag(n=10):
+    out = []
+    try:
+        for fn in sorted(os.listdir(DIAG_DIR))[-n:][::-1]:
+            p = os.path.join(DIAG_DIR, fn)
+            try:
+                with open(p, encoding="utf-8") as f:
+                    out.append({"file": fn, "data": json.load(f)})
+            except Exception:  # noqa: BLE001
+                continue
+    except FileNotFoundError:
+        return []
+    return out
+
+
+def warm_tts():
+    """开机把最常说的几句合成好，避免老人第一次喊话时等 2 秒才出声。
+
+    微软合成接口偶发超时，单句失败不能中断整轮 —— 否则后面的常用语全都没预热。
+    每句最多试两次，全失败就跳过，等真正用到时再合成。
+    """
+    keys = ("wake_ack", "wake_only", "next", "prev", "pause", "play",
+            "volume_up", "volume_down", "nothing_playing", "notfound")
+    done = fail = 0
+    for k in keys:
+        t = rules.reply(k)
+        if not t or len(t) > 20:
+            continue
+        ok = False
+        for attempt in range(2):
+            try:
+                tts_mp3(t)
+                ok = True
+                break
+            except Exception as e:  # noqa: BLE001
+                if attempt == 1:
+                    print("[tts] warm %s skip %r" % (k, e), flush=True)
+                else:
+                    time.sleep(1.5)
+        done += 1 if ok else 0
+        fail += 0 if ok else 1
+    print("[tts] warm done ok=%d fail=%d" % (done, fail), flush=True)
+
+
 def _near_command(text, threshold=0.78):
     """文本很像某条指令但没有唤醒词时返回 no-wake-maybe，否则返回空。"""
     try:
@@ -1094,9 +1167,8 @@ APP_META = [
     ("voiceremote.apk", "语音遥控", "装好点开，按提示完成授权"),
     ("fongmi-hometv.apk", "影视", "已换包名，不会和机器上原有的影视冲突"),
 ]
-APP_EXTRA = [
-    ("fongmi.apk", "影视（官方原版）", "装上面的包提示冲突时，才用这个替换掉原来的"),
-]
+# 备用版本：目前不放官方原版（会和机器上已有影视撞包名）
+APP_EXTRA = []
 
 
 def apk_html(host):
@@ -1352,6 +1424,9 @@ class H(BaseHTTPRequestHandler):
                                "reply": rules.reply("resume_last"),
                                "title": lw.get("title", ""),
                                "ep_label": lw.get("ep_label", "")})
+        if u.path == "/diag":
+            n = int((q.get("n") or ["10"])[0] or 10)
+            return self._send({"n": n, "items": read_diag(n)})
         if u.path == "/logs":
             n = int((q.get("n") or ["50"])[0] or 50)
             bad = (q.get("bad") or [""])[0] in ("1", "true", "yes")
@@ -1368,6 +1443,15 @@ class H(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         n = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(n) if n else b""
+        if u.path == "/diag":
+            try:
+                j = json.loads(body.decode("utf-8", "replace") or "{}")
+            except Exception:  # noqa: BLE001
+                j = {}
+            cli = self._client_id()
+            name = save_diag(cli, j)
+            print("[diag] %s from %s" % (name, cli), flush=True)
+            return self._send({"ok": True, "file": name})
         if u.path == "/intent":
             try:
                 j = json.loads(body.decode("utf-8", "replace") or "{}")
@@ -1439,6 +1523,8 @@ if __name__ == "__main__":
     rules.save_defaults_if_missing()
     threading.Thread(target=build_asr, daemon=True).start()
     threading.Thread(target=load_channels, kwargs={"force": True}, daemon=True).start()
+    # 播报语预热要等网络就绪，放后台线程，失败不影响主服务
+    threading.Thread(target=warm_tts, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)
     srv.daemon_threads = True
     print("[boot] 0.0.0.0:%d model=%s" % (PORT, MODEL_DIR), flush=True)
