@@ -212,7 +212,13 @@ LLM_SYS = (
     "听不出明确意图时（例如「那个东西」「整一下子」「嗯嗯啊啊」这类含糊话），必须返回 none，绝对不要猜。"
     "只输出一个JSON对象，不要解释，不要代码块。"
     "action 只能是: play,pause,next,prev,volume_up,volume_down,mute,open_live,next_channel,"
-    "live_channel,search_vod,resume_last,dismiss,back,home,none。"
+    "live_channel,search_vod,resume_last,recommend,dismiss,back,home,none。"
+    "recommend 用于老人说想看某一类（打仗的/农村的/搞笑的/年代剧/破案的…）而不是具体片名时，"
+    "此时 target 填类型关键词（如 战争、农村、喜剧、年代、古装、谍战），不要编一个具体片名。"
+    '例：老人说「我想看打仗的电视剧」→ {"action":"recommend","target":"战争"}；'
+    '老人说「有没有讲农村的」→ {"action":"recommend","target":"农村"}；'
+    '老人说「放个搞笑的」→ {"action":"recommend","target":"喜剧"}。'
+    '绝不能把「打仗的电视剧」「农村的」当成片名放进 search_vod 的 target。' 
     "关键区分（必须按状态判断，不要猜）："
     "- play：继续播当前这个节目。当状态里 now_playing 非空（有在播或暂停中的内容）时用它。"
     "- resume_last：当前没有任何在播内容，用户想接着上次看的节目往下看。"
@@ -222,7 +228,8 @@ LLM_SYS = (
     '示例: {"action":"play","target":""}'
 )
 _ACTIONS = {"play", "pause", "next", "prev", "volume_up", "volume_down", "mute", "open_live",
-            "next_channel", "live_channel", "search_vod", "resume_last", "back", "home", "none"}
+            "next_channel", "live_channel", "search_vod", "resume_last", "recommend",
+            "back", "home", "none"}
 
 # 这些动作天生有歧义（取决于电视当前状态），必须交给模型结合上下文判断
 AMBIGUOUS = {"play"}
@@ -235,16 +242,23 @@ def llm_intent(text, ctx=None):
     if ctx:
         user = "电视当前状态：%s\n用户原话：%s" % (
             json.dumps(ctx, ensure_ascii=False), text)
-    body = json.dumps({"model": LLM_MODEL, "temperature": 0, "max_tokens": 80,
+    # 注意：deepseek-v4.1-flash 是推理模型，会先输出 reasoning_content。
+    # 之前 max_tokens=80 全被推理吃光，content 永远是空串 —— 大模型连上了却从不产出结果，
+    # 这就是"感觉没用上大模型"的真正原因。给足 800 并优先读 content、空了再从 reasoning 里捞。
+    body = json.dumps({"model": LLM_MODEL, "temperature": 0, "max_tokens": 800,
                        "messages": [{"role": "system", "content": LLM_SYS},
                                     {"role": "user", "content": user}]}).encode()
     req = urllib.request.Request(
         LLM_BASE + "/chat/completions", data=body,
         headers={"Content-Type": "application/json", "Authorization": "Bearer " + LLM_KEY})
     try:
-        with urllib.request.urlopen(req, timeout=3) as r:
+        with urllib.request.urlopen(req, timeout=6) as r:
             data = json.loads(r.read().decode("utf-8", "replace"))
-        c = data["choices"][0]["message"]["content"].strip()
+        msg = data["choices"][0]["message"]
+        c = (msg.get("content") or "").strip()
+        if not c:
+            # 兜底：推理模型的 JSON 可能只出现在 reasoning_content 里
+            c = (msg.get("reasoning_content") or "").strip()
         c = c.replace("```json", "").replace("```", "").strip()
         m = re.search(r"\{.*\}", c, re.S)
         if not m:
@@ -330,16 +344,19 @@ def llm_choose(text, titles):
     opts = "；".join("%d.%s" % (i + 1, t) for i, t in enumerate(titles))
     sys_p = ("用户在回答电视遥控的追问。候选节目：" + opts +
              "。只输出JSON：{\"pick\":序号}，序号从1开始；完全对不上就输出{\"pick\":0}。不要解释。")
-    body = json.dumps({"model": LLM_MODEL, "temperature": 0, "max_tokens": 24,
+    body = json.dumps({"model": LLM_MODEL, "temperature": 0, "max_tokens": 400,
                        "messages": [{"role": "system", "content": sys_p},
                                     {"role": "user", "content": text}]}).encode()
     req = urllib.request.Request(
         LLM_BASE + "/chat/completions", data=body,
         headers={"Content-Type": "application/json", "Authorization": "Bearer " + LLM_KEY})
     try:
-        with urllib.request.urlopen(req, timeout=6) as r:
+        with urllib.request.urlopen(req, timeout=8) as r:
             data = json.loads(r.read().decode("utf-8", "replace"))
-        c = data["choices"][0]["message"]["content"]
+        msg2 = data["choices"][0]["message"]
+        c = (msg2.get("content") or "").strip()
+        if not c:
+            c = (msg2.get("reasoning_content") or "").strip()
         m = re.search(r"\{\s*\"pick\"\s*:\s*(\d+)\s*\}", c)
         if not m:
             m = re.search(r"\d+", c)
@@ -368,7 +385,7 @@ def llm_guide(text, ctx=None):
              "绝对不要提到任何具体节目名或频道名 —— 你并不知道他想看什么，猜错会更糟。"
              + ("现在电视在放：%s。" % now if now else "现在电视没在放。")
              + "只输出这一句话，不要解释。")
-    body = json.dumps({"model": LLM_MODEL, "temperature": 0.4, "max_tokens": 40,
+    body = json.dumps({"model": LLM_MODEL, "temperature": 0.4, "max_tokens": 400,
                        "messages": [{"role": "system", "content": sys_p},
                                     {"role": "user", "content": text}]}).encode()
     req = urllib.request.Request(
@@ -411,16 +428,17 @@ def warm_guides():
                  "用于没听清老人说话时请他再说一遍。要求：像家里人说话，不要书面语，"
                  "不要出现「抱歉」「无法理解」，不要提任何节目名或频道名。"
                  "每行一句，不要编号，不要解释。")
-        body = json.dumps({"model": LLM_MODEL, "temperature": 0.8, "max_tokens": 200,
+        body = json.dumps({"model": LLM_MODEL, "temperature": 0.8, "max_tokens": 800,
                            "messages": [{"role": "system", "content": sys_p},
                                         {"role": "user", "content": "生成8句"}]}).encode()
         req = urllib.request.Request(
             LLM_BASE + "/chat/completions", data=body,
             headers={"Content-Type": "application/json", "Authorization": "Bearer " + LLM_KEY})
         try:
-            with urllib.request.urlopen(req, timeout=8) as r:
+            with urllib.request.urlopen(req, timeout=12) as r:
                 data = json.loads(r.read().decode("utf-8", "replace"))
-            txt = (data["choices"][0]["message"]["content"] or "")
+            m0 = data["choices"][0]["message"]
+            txt = (m0.get("content") or "") or (m0.get("reasoning_content") or "")
             for line in txt.splitlines():
                 line = line.strip().strip('-·*0123456789.、 )）"\'「」')
                 if 4 <= len(line) <= 20 and not re.search(r"节目名|频道名|抱歉|无法理解", line):
@@ -590,6 +608,37 @@ def intent(text, ctx=None, client=None, skip_wake=False):
     # 只有指令本身几乎完全命中（“继续播放”“换台”=1.00）时才让指令优先。
     tgt = strip_lead(raw)
     wants = re.search(r"看|放|播|搜|找|来", raw)
+
+    # 「把那个打仗的片子放一下」「有没有讲农村的电视剧」这类话里有描述词，
+    # 根本不是片名。以前被下面的「动词+片名」分支直接当片名去搜，
+    # 搜不到就回「没找到把那个打仗的片子放一下」—— 大模型一次都没被用上。
+    # 判据：句子里出现"描述性"的虚词/类别词时，先让模型理解。
+    # 描述性口语（不是片名）：先看能不能直接归到某个类型，能就零延迟走推荐；
+    # 归不到再交给模型理解。规则已经很有把握（best_conf 高）时不动它。
+    if _descriptive(raw) and best_conf < 0.85:
+        g = _genre_of(raw)
+        is_movie = bool(re.search(r"电影|片子|影片", raw))
+        # 只说了「放个老电影」：类型不明但明确是电影，按电影推荐
+        if g or is_movie:
+            return {"action": "recommend", "target": "", "movie": is_movie,
+                    "genre": g, "ep": parse_episode(raw), "reply": "找个好看的",
+                    "via": "rule", "conf": 0.85}
+        r = llm_intent(raw, ctx)
+        if r and r["action"] != "none":
+            out = {"action": r["action"], "target": r["target"], "ep": parse_episode(raw),
+                   "reply": rules.reply(r["action"]), "via": "llm", "conf": r["conf"]}
+            if r["action"] == "recommend":
+                out["movie"] = bool(re.search(r"电影|片子|影片", raw))
+                out["genre"] = _genre_of((r.get("target") or "") + raw)
+                out["reply"] = "找个好看的"
+            return out
+        # 模型也没给出结论：这些词句不可能是片名，别去搜片，直接追问一句
+        npd = (ctx or {}).get("now_playing") or {}
+        if not (npd.get("title") and not npd.get("paused")):
+            return {"action": "clarify", "target": "", "reply": next_guide(),
+                    "via": "guide", "conf": 0.0}
+        return {"action": "none", "target": "", "reply": "", "via": "none", "conf": 0.0}
+
     if tgt and len(tgt) >= 2 and wants and best_conf < 0.95 and not looks_live(tgt):
         return {"action": "search_vod", "target": tgt, "ep": parse_episode(raw),
                 "reply": "找" + tgt, "via": "rule", "conf": 0.7}
@@ -654,8 +703,21 @@ def intent(text, ctx=None, client=None, skip_wake=False):
 
     r = llm_intent(raw, ctx)
     if r and r["action"] != "none":
-        return {"action": r["action"], "target": r["target"], "ep": parse_episode(raw),
-                "reply": rules.reply(r["action"]), "via": "llm", "conf": r["conf"]}
+        # 模型有时仍把类型词塞进 search_vod（"打仗的电视剧"），后处理纠正：
+        # target 其实是类型描述时改成 recommend，否则会拿它去搜片名然后「没找到」。
+        if r["action"] == "search_vod":
+            g0 = _genre_of((r.get("target") or "") + " " + raw)
+            if g0 and not re.search(r"第\s*\d+\s*集", raw):
+                r = {"action": "recommend", "target": g0, "conf": r.get("conf", 0.75)}
+        out = {"action": r["action"], "target": r["target"], "ep": parse_episode(raw),
+               "reply": rules.reply(r["action"]), "via": "llm", "conf": r["conf"]}
+        if r["action"] == "recommend":
+            # 模型给的是类型词（战争/农村/…），映射到推荐片池
+            g = _genre_of(r.get("target") or raw)
+            out["movie"] = bool(re.search(r"电影|片子|影片", raw))
+            out["genre"] = g
+            out["reply"] = "找个好看的"
+        return out
 
     # 阈值从 0.5 提到 0.62：0.5 会把「嗯嗯啊啊那个」这类含糊话硬按成某个指令，
     # 老人听到的结果就是「乱回复」。宁可落到下面去反问一句。
@@ -970,6 +1032,29 @@ def parse_recommend(text):
     return {"movie": movie, "genre": genre}
 
 
+def _genre_of(text):
+    """把老人/模型说的类型词归一到 REC_GENRE 的键；认不出就返回空。"""
+    t = clean_text(text or "")
+    if not t:
+        return ""
+    for g in REC_GENRE:
+        if g in t:
+            return g
+    alias = {
+        "打仗": "战争", "战争": "战争", "打仗的": "战争", "打鬼子": "战争", "军旅": "战争",
+        "农村": "农村", "乡下": "农村", "农民": "农村",
+        "家长里短": "家庭", "家庭": "家庭", "一家人": "家庭",
+        "年代": "年代", "老辈子": "年代", "六七十年代": "年代",
+        "古装": "古装", "古代": "古装", "古时候": "古装", "皇宫": "古装",
+        "破案": "谍战", "谍战": "谍战", "特务": "谍战", "悬疑": "谍战",
+        "搞笑": "喜剧", "喜剧": "喜剧", "逗乐": "喜剧", "笑": "喜剧",
+    }
+    for k, v in alias.items():
+        if k in t:
+            return v
+    return ""
+
+
 def recommend_pick(movie=False, genre="", ep=0, tries=2):
     """从片池里挑一部能搜到的；最多试 4 部，全搜不到返回 None。"""
     pool = list(REC_GENRE.get(genre) or (REC_MOVIE if movie else REC_TV))
@@ -1215,6 +1300,19 @@ def _vague(text):
         return False
     core = "".join(ch for ch in t if ch not in _FILLER)
     return core == ""
+
+
+# 这些词说明老人在"描述想看什么"，不是报片名
+_DESC_RE = re.compile(
+    r"那个|这个|那种|这种|打仗|战争|农村|家长里短|年代|古装|破案|悬疑|搞笑|喜剧|"
+    r"老电影|老片子|好看的|电视剧|电影|片子|节目|频道|打仗的|讲.+的|有没有|"
+    r"刚才|刚刚|上一个|前面那个|再放一遍|再看一遍|换一个|别的")
+
+
+def _descriptive(text):
+    """句子里有描述词/类别词 —— 那是在说"想看什么样的"，不是片名。"""
+    t = clean_text(text)
+    return bool(_DESC_RE.search(t))
 
 
 def _near_command(text, threshold=0.78):
