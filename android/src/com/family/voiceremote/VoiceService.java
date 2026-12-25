@@ -73,6 +73,7 @@ public class VoiceService extends Service {
     private volatile long wakeAt = 0;
     private volatile long wakeWindow = WAKE_WINDOW_MS;
     private volatile long quietUntil = 0;          // 播报期间不收音，避免把自己的声音当指令
+    private volatile long ackAt = 0;               // 本地已应过「我在」的时间，避免重复播报
     private android.media.MediaPlayer mp;
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
 
@@ -97,6 +98,22 @@ public class VoiceService extends Service {
         ui.removeCallbacks(wakeTimeout);
         long left = wakeWindow - (System.currentTimeMillis() - wakeAt);
         if (left > 200) ui.postDelayed(wakeTimeout, left + 60);
+    }
+
+    /**
+     * KWS 一命中就立刻弹层 + 应声，不等云端。
+     * 老人必须马上知道「听到了」，否则分不清是没听到还是在处理。
+     */
+    private void ackNow() {
+        ackAt = System.currentTimeMillis();
+        STATUS = "我在听…";
+        Overlay.wake(this);
+        speak(rules_ack());
+    }
+
+    /** 应答词跟随服务端配置，拿不到就用「我在」。 */
+    private String rules_ack() {
+        return "我在";
     }
 
     private static final int LOG_KEEP_CHARS = 12000;   // 内存里多留一些，上传诊断时用
@@ -451,6 +468,8 @@ public class VoiceService extends Service {
                     wakeWindow = WAKE_WINDOW_MS;
                     armWakeTimeout();
                     woke = true;
+                    // 本地一命中就立刻弹层 + 应声，不等云端 —— 老人需要立刻知道「听到了」
+                    ackNow();
                     log("听到唤醒词");
                 }
                 if (!woke) continue;
@@ -526,7 +545,8 @@ public class VoiceService extends Service {
         // 纯播报类：只出声 + 弹层，不动画面（也不需要 FongMi 在跑）
         if ("wake_only".equals(action)) {
             Overlay.show(this, reply.isEmpty() ? "我在" : reply, "请说指令");
-            speak(reply);
+            // 端上刚命中唤醒词时已经应过「我在」，这里别再重复说一遍
+            if (System.currentTimeMillis() - ackAt > 2600) speak(reply);
             return;
         }
         if ("dismiss".equals(action)) {
@@ -574,9 +594,22 @@ public class VoiceService extends Service {
         JSONObject first = steps.optJSONObject(0);
         boolean onlyHome = steps.length() == 1 && first != null
                 && "home".equals(first.optString("op", ""));
-        int port = port(ctx, p);
+        // 只有真正要驱动影视的步骤才去探测端口。
+        // 调音量、回主页、纯播报都不需要影视在跑，否则会白等 7 秒还挡住收音。
+        boolean needTv = false;
+        for (int i = 0; i < steps.length(); i++) {
+            JSONObject st0 = steps.optJSONObject(i);
+            if (st0 == null) continue;
+            String op0 = st0.optString("op", "none");
+            if ("control".equals(op0) || "push".equals(op0) || "key".equals(op0)
+                    || "cast".equals(op0) || "open".equals(op0) || "back".equals(op0)) {
+                needTv = true;
+                break;
+            }
+        }
+        int port = needTv ? port(ctx, p) : 0;
         boolean launched = false;
-        if (port <= 0) {
+        if (needTv && port <= 0) {
             // 影视被系统回收时不能把指令丢掉：拉起后等端口就绪，再把步骤重放一遍
             log("影视没就绪，拉起后等它");
             if (ctx instanceof VoiceService) {
@@ -587,7 +620,8 @@ public class VoiceService extends Service {
             launched = true;
             for (int i = 0; i < 14 && port <= 0; i++) {
                 sleep(500);
-                port = port(ctx, p);
+                // 必须 force：刚扫过没找到会被缓存 20 秒，不强制就永远等不到
+                port = port(ctx, p, true);
             }
             if (port <= 0) {
                 log("等不到影视就绪，指令放弃");
@@ -868,6 +902,17 @@ public class VoiceService extends Service {
     private static long cachedAt = 0;
 
     static int port(Context ctx, SharedPreferences p) {
+        return port(ctx, p, false);
+    }
+
+    /**
+     * 探测 FongMi 本地服务端口（9978-9998）。
+     *
+     * force=false 时，刚扫过且没找到就在 20 秒内直接返回 0 ——
+     * 全扫最坏 21×120ms ≈ 2.5 秒，每句话都扫会把识别拖成两三秒，
+     * 日志里的 "none（2662ms）" 就是这么来的。
+     */
+    static int port(Context ctx, SharedPreferences p, boolean force) {
         String fixed = p.getString("fongmi", "").trim();
         if (!fixed.isEmpty()) {
             try {
@@ -876,6 +921,7 @@ public class VoiceService extends Service {
             }
         }
         long now = System.currentTimeMillis();
+        if (!force && cachedPort <= 0 && cachedAt > 0 && now - cachedAt < 20000) return 0;
         if (cachedPort > 0 && now - cachedAt < 60000 && probe(port0(cachedPort))) return cachedPort;
         for (int pt = 9978; pt < 9999; pt++) {
             if (probe(port0(pt))) {
@@ -885,6 +931,7 @@ public class VoiceService extends Service {
             }
         }
         cachedPort = 0;
+        cachedAt = now;   // 记住"扫过但没找到"，避免下一句重新全扫
         return 0;
     }
 
