@@ -46,12 +46,18 @@ public class VoiceService extends Service {
     // 端点检测参数
     private static final double ENERGY_ON = 0.028;      // 起录阈值
     private static final double ENERGY_KEEP = 0.014;    // 续录阈值
+    private static final double ENERGY_WAKE_ON = 0.022; // 唤醒窗口内开录阈值（略低于起录，老人开口偏轻）
     private static final int MIN_SPEECH_MS = 420;       // 有效语音最短时长
     private static final int SILENCE_END_MS = 620;      // 静音多久判定说完
+    private static final int SILENCE_AFTER_WAKE_MS = 950; // 唤醒后放宽，容纳「小团小团…看中央一台」中间的停顿
     private static final int MAX_RECORD_MS = 6000;      // 单句上限
+    // 唤醒后这一句另有更短的上限：电视一直在响时端点永远切不出静音，
+    // 沿用 6 秒会让老人等足 6 秒才听到回应。2.8 秒足够说完「看中央一台」。
+    private static final int WAKE_MAX_RECORD_MS = 2400;
     private static final int PREROLL_MS = 260;          // 前置缓冲，避免吃掉首字
     private static final long COOLDOWN_MS = 900;        // 两次识别最小间隔
     private static final long WAKE_WINDOW_MS = 6500;    // 唤醒后等指令的时间，超时自动取消（对齐小度）
+    private static final long WAKE_LISTEN_MS = 4200;    // 窗口内真正开录的时间，之后只保留唤醒能力
     private static final long CLARIFY_MS = 18000;       // 反问后等老人回答，窗口放宽
 
     public static volatile boolean RUNNING = false;
@@ -71,9 +77,15 @@ public class VoiceService extends Service {
     private android.os.PowerManager.WakeLock cpuLock;
     private Kws kws;
     private volatile long wakeAt = 0;
+    // 正在等服务端结果：这段时间收到的全是电视/环境声，一律丢弃。
+    // 不加这个的话，指令刚上传、影视还没起播，主循环就会把电视声当成下一句结算。
+    private volatile boolean handling = false;
     private volatile long wakeWindow = WAKE_WINDOW_MS;
     private volatile long quietUntil = 0;          // 播报期间不收音，避免把自己的声音当指令
-    private volatile long ackAt = 0;               // 本地已应过「我在」的时间，避免重复播报
+    // 执行队列：影视操作串行跑。收音线程只负责录和上传，
+    // 这样「推开影视最多等 7 秒」不会再冻住麦克风。
+    private static final java.util.concurrent.ExecutorService EXEC_QUEUE =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
     private android.media.MediaPlayer mp;
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
 
@@ -81,7 +93,13 @@ public class VoiceService extends Service {
     private final Runnable wakeTimeout = new Runnable() {
         @Override
         public void run() {
-            long idle = System.currentTimeMillis() - wakeAt;
+            // 播报期间收音被屏蔽，这段时间不能算进「老人没说话」
+            long now = System.currentTimeMillis();
+            if (now < quietUntil) {
+                ui.postDelayed(this, quietUntil - now + 120);
+                return;
+            }
+            long idle = now - wakeAt;
             if (idle < wakeWindow) {
                 ui.postDelayed(this, wakeWindow - idle + 60);
                 return;
@@ -96,24 +114,21 @@ public class VoiceService extends Service {
 
     private void armWakeTimeout() {
         ui.removeCallbacks(wakeTimeout);
+        if (wakeAt <= 0) return;   // 窗口已关，不要再排任务
         long left = wakeWindow - (System.currentTimeMillis() - wakeAt);
         if (left > 200) ui.postDelayed(wakeTimeout, left + 60);
     }
 
     /**
-     * KWS 一命中就立刻弹层 + 应声，不等云端。
-     * 老人必须马上知道「听到了」，否则分不清是没听到还是在处理。
+     * KWS 一命中就立刻弹层，只做视觉反馈，不出声。
+     *
+     * 「我在」由服务端判定：只喊唤醒词时返回 wake_only，端上才播一句；
+     * 唤醒词后面直接跟了指令时，服务端返回真动作，端上不插话 ——
+     * 既不盖住后半句，也不会把应答录进录音里。
      */
     private void ackNow() {
-        ackAt = System.currentTimeMillis();
         STATUS = "我在听…";
         Overlay.wake(this);
-        speak(rules_ack());
-    }
-
-    /** 应答词跟随服务端配置，拿不到就用「我在」。 */
-    private String rules_ack() {
-        return "我在";
     }
 
     private static final int LOG_KEEP_CHARS = 12000;   // 内存里多留一些，上传诊断时用
@@ -374,8 +389,9 @@ public class VoiceService extends Service {
         boolean kwsReady = kws.init(this);
         KWS_OK = kwsReady;
         KWS_ERR = kwsReady ? "" : String.valueOf(kws.lastError());
-        STATUS = kwsReady ? "监听中（等唤醒词）" : "监听中";
-        log(kwsReady ? "本地唤醒已启用" : "本地唤醒不可用，改由服务端按唤醒词判断");
+        boolean kwsOn = kwsReady && kws != null && kws.isReady();
+        STATUS = kwsOn ? "监听中（等唤醒词）" : "监听中";
+        log(kwsOn ? "本地唤醒已启用" : "本地唤醒不可用，改由服务端按唤醒词判断");
 
         short[] buf = new short[bufSize];
         ByteArrayOutputStream cur = null;
@@ -385,6 +401,12 @@ public class VoiceService extends Service {
         int speechMs = 0;
         int silenceMs = 0;
         boolean active = false;
+        boolean wokeThis = false;      // 本句是否由本地唤醒发起（决定要不要剥唤醒词）
+        // 环境噪声基线：电视外放通常稳定在某个能量水平。
+        // 唤醒后的「起录门限」必须明显高于这个基线，否则电视里的对白
+        // 会被当成老人在说话整段上传，服务端再拿它去猜意图 —— 表现就是「乱回复」。
+        double ambient = 0.012;
+        double wakeFloor = ENERGY_WAKE_ON;
 
         try {
             recorder.startRecording();
@@ -415,10 +437,71 @@ public class VoiceService extends Service {
             int chunkMs = (int) (n * 1000L / SR);
             byte[] pcm = toBytes(buf, n);
 
+            boolean inWindow = kwsOn && System.currentTimeMillis() - wakeAt < wakeWindow;
+            // 只有刚喊完这一小段时间才开录：再往后电视已经起播，
+            // 继续开着只会把电视对白当指令收进来
+            boolean listenNow = inWindow && System.currentTimeMillis() - wakeAt < WAKE_LISTEN_MS;
+            // 只在「没在收句子」时更新基线，否则老人自己的声音会把基线抬上去
+            if (!active && !inWindow) ambient = ambient * 0.92 + rms * 0.08;
+
+            // 流式唤醒：每块音频都喂 KWS，不等「一句话说完」。
+            // 电视一直在响时能量端点永远切不出句子，老逻辑在播放界面等于聋了。
+            if (kwsOn && !inWindow && !active) {
+                if (kws.feed(toFloats(pcm))) {
+                    wakeAt = System.currentTimeMillis();
+                    wakeWindow = WAKE_WINDOW_MS;
+                    // 用唤醒前的环境声定一个门限：老人说话要比电视外放高出一截，
+                    // 但系数不能太大，否则电视稍响就把老人自己也挡在外面。
+                    // 上限 0.055：电视再响也不能让老人得喊着说才收得到。
+                    wakeFloor = Math.min(0.055, Math.max(ENERGY_WAKE_ON, ambient * 1.5));
+                    armWakeTimeout();
+                    ackNow();
+                    log("听到唤醒词（门限 " + String.format(java.util.Locale.US, "%.3f", wakeFloor) + "）");
+                    // 从唤醒这一刻开始收集，后面的指令跟着同一个包上传
+                    active = true;
+                    wokeThis = true;
+                    speechMs = 0;
+                    silenceMs = 0;
+                    cur = new ByteArrayOutputStream();
+                    cur.write(pcm, 0, pcm.length);
+                    preLen = 0;
+                    continue;
+                }
+                // 没命中：这段只是电视声/环境声，丢掉不攒
+                preLen = 0;
+                continue;
+            }
+
+            // 正在等服务端 / 正在执行：只停「收句子」，唤醒检测照常跑，
+            // 否则驱动影视那几秒里喊「小团小团」又变成没反应。
+            if (handling) {
+                active = false;
+                cur = null;
+                speechMs = 0;
+                silenceMs = 0;
+                preLen = 0;
+                continue;
+            }
+
             if (!active) {
+                if (kwsOn) {
+                    if (listenNow && rms >= wakeFloor) {
+                        // 唤醒窗口内、且明显高于环境噪声：判定是老人在说话
+                        active = true;
+                        wokeThis = true;
+                        speechMs = chunkMs;
+                        silenceMs = 0;
+                        cur = new ByteArrayOutputStream();
+                        cur.write(pcm, 0, pcm.length);
+                    }
+                    // 窗口内但没有说话声：继续保持监听，不攒静音
+                    continue;
+                }
+                // KWS 不可用：退回能量端点，交服务端按唤醒词判断
                 preLen = pushRing(preroll, preLen, pcm);
                 if (rms >= ENERGY_ON) {
                     active = true;
+                    wokeThis = false;
                     speechMs = chunkMs;
                     silenceMs = 0;
                     cur = new ByteArrayOutputStream();
@@ -431,7 +514,9 @@ public class VoiceService extends Service {
             }
 
             cur.write(pcm, 0, pcm.length);
-            if (rms >= ENERGY_KEEP) {
+            // 续录门限略高于环境噪声就够了，太大会把句子切断
+            double keep = Math.max(ENERGY_KEEP, ambient * 1.15);
+            if (rms >= keep) {
                 speechMs += chunkMs;
                 silenceMs = 0;
             } else {
@@ -439,60 +524,69 @@ public class VoiceService extends Service {
             }
 
             int totalMs = speechMs + silenceMs;
-            boolean done = (silenceMs >= SILENCE_END_MS && speechMs >= MIN_SPEECH_MS)
-                    || totalMs >= MAX_RECORD_MS;
+            // 唤醒后的第一句放宽静音判定：老人常说「小团小团……看中央一台」，
+            // 中间有个停顿，620ms 就切断的话只能拿到唤醒词本身。
+            int needSil = wokeThis ? SILENCE_AFTER_WAKE_MS : SILENCE_END_MS;
+            int maxMs = wokeThis ? WAKE_MAX_RECORD_MS : MAX_RECORD_MS;
+            boolean done = (silenceMs >= needSil && (speechMs >= MIN_SPEECH_MS || wokeThis))
+                    || totalMs >= maxMs;
             if (!done) continue;
 
             byte[] audioData = cur.toByteArray();
             cur = null;
-            boolean usable = speechMs >= MIN_SPEECH_MS;
+            boolean usable = speechMs >= MIN_SPEECH_MS || wokeThis;
+            boolean woke = wokeThis;
             active = false;
+            wokeThis = false;
             speechMs = 0;
             silenceMs = 0;
             preLen = 0;
-            STATUS = kwsReady ? "监听中（等唤醒词）" : "监听中";
+            STATUS = kwsOn ? "监听中（等唤醒词）" : "监听中";
 
             if (!usable) continue;
             if (System.currentTimeMillis() - lastFire < COOLDOWN_MS) continue;
             lastFire = System.currentTimeMillis();
 
-            // 本地唤醒门控：只认 KWS 命中的「小团小团」，命中后一段时间内免再喊。
-            // KWS 不可用时把 X-Wake 置 0，交回服务端按句首唤醒词判断。
-            boolean woke = false;
-            if (kwsReady && kws != null && kws.isReady()) {
-                boolean inWindow = System.currentTimeMillis() - wakeAt < wakeWindow;
-                if (inWindow) {
-                    woke = true;
-                } else if (kws.hit(toFloats(audioData))) {
-                    wakeAt = System.currentTimeMillis();
-                    wakeWindow = WAKE_WINDOW_MS;
-                    armWakeTimeout();
-                    woke = true;
-                    // 本地一命中就立刻弹层 + 应声，不等云端 —— 老人需要立刻知道「听到了」
-                    ackNow();
-                    log("听到唤醒词");
-                }
-                if (!woke) continue;
-            }
-
             STATUS = "识别中…";
-            try {
-                handle(audioData, woke);
-            } catch (Exception e) {
-                log("处理失败: " + e);
-            }
-            STATUS = kwsReady ? "监听中（等唤醒词）" : "监听中";
+            handling = true;
+            // 立刻关掉免唤醒窗口：从这一刻到结果返回之间收到的都是电视声，
+            // 不能再收进来当下一句；窗口由 handle 按结果决定是否重开。
+            wakeAt = 0;
+            wakeWindow = WAKE_WINDOW_MS;
+            ui.removeCallbacks(wakeTimeout);
+            final byte[] data = audioData;
+            final boolean woken = woke;
+            // 网络识别 + 驱动影视可能耗 1~3 秒，绝不能占着录音线程，
+            // 否则这几秒里再喊「小团小团」完全没反应（电视在播时尤其明显）
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        handle(data, woken);
+                    } catch (Exception e) {
+                        log("处理失败: " + e);
+                    } finally {
+                        handling = false;
+                    }
+                }
+            }, "voice-handle").start();
+            STATUS = kwsOn ? "监听中（等唤醒词）" : "监听中";
         }
         releaseRecorder();
     }
 
     private void handle(byte[] pcm, boolean woke) throws Exception {
         String host = sp.getString("server", "192.168.1.204:3070").trim();
-        int fp = port(this, sp);
+        // 只读缓存，不扫端口：全扫最坏 2.5 秒，这段只是为了上报电视状态，
+        // 不该让老人多等 —— 真正的端口探测留给真正要驱动影视的 exec()。
+        int fp = portCached();
         // 把电视当前状态一并上报：模型据此判断"继续播放"等有歧义的说法
         String state = fp > 0 ? tvState(fp) : "";
         long t0 = System.currentTimeMillis();
         STATUS = "识别中…";
+        // 已经弹着「我在」时，把副文案换成「正在理解」，让老人知道在办了。
+        // 只有确实被唤醒过才更新，否则 KWS 不可用的机器会留一个卡住的弹层。
+        if (woke) Overlay.thinking(this, "正在理解…");
 
         String resp;
         try {
@@ -544,12 +638,20 @@ public class VoiceService extends Service {
 
         // 纯播报类：只出声 + 弹层，不动画面（也不需要 FongMi 在跑）
         if ("wake_only".equals(action)) {
+            // 只喊了唤醒词：像小度一样应一声「我在」，然后把窗口重新拉满，
+            // 老人听完这句再慢慢说要干什么（播报期间收音被屏蔽的那段会由超时任务顺延）
             Overlay.show(this, reply.isEmpty() ? "我在" : reply, "请说指令");
-            // 端上刚命中唤醒词时已经应过「我在」，这里别再重复说一遍
-            if (System.currentTimeMillis() - ackAt > 2600) speak(reply);
+            speak(reply.isEmpty() ? "我在" : reply);
+            wakeAt = System.currentTimeMillis();
+            wakeWindow = WAKE_WINDOW_MS;
+            armWakeTimeout();
             return;
         }
         if ("dismiss".equals(action)) {
+            // 老人明确说「没事了」：收起窗口，别让下一句电视声又被当成指令
+            wakeAt = 0;
+            wakeWindow = WAKE_WINDOW_MS;
+            ui.removeCallbacks(wakeTimeout);
             Overlay.show(this, reply.isEmpty() ? "好" : reply, text);
             speak(reply);
             return;
@@ -564,12 +666,29 @@ public class VoiceService extends Service {
             return;
         }
 
-        // 执行完一句：对话窗口从现在重新计时，老人可以接着补一句，不用再喊唤醒词
-        wakeAt = System.currentTimeMillis();
+        // 执行前就关掉免唤醒窗口：影视一起来就会出声，之后任何窗口内收到的
+        // 都只是电视对白，会被当成新指令（"乱回复"的主要来源）。
+        // 需要连续说的场景只有「反问选哪一个」，那条分支自己会把窗口拉到 18 秒。
+        wakeAt = 0;
         wakeWindow = WAKE_WINDOW_MS;
-        armWakeTimeout();
+        ui.removeCallbacks(wakeTimeout);
         Overlay.show(this, reply.isEmpty() ? text : reply, text);
-        exec(this, j, sp);
+        // 执行阶段不再屏蔽收音：免唤醒窗口已经关掉了（wakeAt=0），
+        // 这段时间只有重新喊「小团小团」才会再收话，不会再捡到电视声。
+        handling = false;
+        final Context ctx0 = this;
+        final JSONObject jobj = j;
+        final SharedPreferences sp0 = sp;
+        EXEC_QUEUE.submit(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    exec(ctx0, jobj, sp0);
+                } catch (Exception e) {
+                    log("执行失败: " + e);
+                }
+            }
+        });
     }
 
     /** 异常时既出声又弹层，让老人知道发生了什么。 */
@@ -577,6 +696,10 @@ public class VoiceService extends Service {
         STATUS = "监听中（等唤醒词）";
         Overlay.show(this, say, detail == null || detail.isEmpty() ? sub : detail);
         speak(say);
+        // 报错后重新给一个窗口：老人通常会立刻再说一遍，不该逼他重新喊唤醒词
+        wakeAt = System.currentTimeMillis();
+        wakeWindow = WAKE_WINDOW_MS;
+        armWakeTimeout();
     }
 
     /**
@@ -738,6 +861,14 @@ public class VoiceService extends Service {
     }
 
     private boolean play(File f) {
+        return play(f, true);
+    }
+
+    /**
+     * @param hold true 时按播放时长屏蔽收音（防止自己的声音被当成指令）；
+     *             false 用于「我在」这类极短应答，不能挡住老人接着说的指令。
+     */
+    private boolean play(File f, boolean hold) {
         try {
             if (mp != null) {
                 try {
@@ -751,7 +882,7 @@ public class VoiceService extends Service {
             mp.setDataSource(f.getAbsolutePath());
             mp.prepare();
             int ms = mp.getDuration();
-            quietUntil = System.currentTimeMillis() + Math.max(1400, ms + 450);
+            if (hold) quietUntil = System.currentTimeMillis() + Math.max(1400, ms + 450);
             mp.start();
             return true;
         } catch (Exception e) {
@@ -762,9 +893,13 @@ public class VoiceService extends Service {
 
     /** 网关不通时的兜底（系统 TTS，音色不如小度）。 */
     private void fallbackTts(String s) {
+        fallbackTts(s, true);
+    }
+
+    private void fallbackTts(String s, boolean hold) {
         if (tts == null || s == null || s.isEmpty()) return;
         try {
-            quietUntil = System.currentTimeMillis() + 700 + s.length() * 240L;
+            if (hold) quietUntil = System.currentTimeMillis() + 700 + s.length() * 240L;
             tts.speak(s, TextToSpeech.QUEUE_FLUSH, null, "vr");
         } catch (Exception ignored) {
         }
@@ -903,6 +1038,17 @@ public class VoiceService extends Service {
 
     static int port(Context ctx, SharedPreferences p) {
         return port(ctx, p, false);
+    }
+
+    /**
+     * 只读缓存，坚决不扫端口。
+     *
+     * 上报电视状态只是为了给模型补上下文，全扫一次最坏 2.5 秒，
+     * 不该让老人为这个多等。真正要驱动影视时由 exec() 走 port(...) 去探测。
+     */
+    static int portCached() {
+        if (cachedPort > 0 && System.currentTimeMillis() - cachedAt < 60000) return cachedPort;
+        return 0;
     }
 
     /**
