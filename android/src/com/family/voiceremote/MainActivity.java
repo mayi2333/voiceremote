@@ -28,6 +28,7 @@ public class MainActivity extends Activity {
     private TextView logView;
     private Button toggle;
     private Button overlayBtn;
+    private Button diagBtn;
     private SharedPreferences sp;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
@@ -138,6 +139,32 @@ public class MainActivity extends Activity {
         row.addView(t2, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
         root.addView(row);
 
+        // 只在有问题时手动点：把最近运行日志打包发给网关，平时不产生任何上传
+        diagBtn = new Button(this);
+        diagBtn.setText("上传运行日志");
+        diagBtn.setTextSize(14);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, (int) (44 * d));
+        dlp.topMargin = (int) (8 * d);
+        diagBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                save();
+                diagBtn.setText("正在上传…");
+                diagBtn.setEnabled(false);
+                VoiceService.uploadDiag(MainActivity.this);
+                ui.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        diagBtn.setEnabled(true);
+                        diagBtn.setText("上传运行日志");
+                        statusView.setText("日志已上传，可以让小团看问题了");
+                    }
+                }, 2600);
+            }
+        });
+        root.addView(diagBtn, dlp);
+
         root.addView(label("最近动作", d));
         ScrollView scroll = new ScrollView(this);
         logView = new TextView(this);
@@ -165,12 +192,15 @@ public class MainActivity extends Activity {
         @Override
         public void run() {
             statusView.setText(VoiceService.STATUS);
-            logView.setText(VoiceService.LOG);
+            logView.setText(VoiceService.logTail(4000));
             toggle.setText(VoiceService.RUNNING ? "关闭语音控制" : "开启语音控制");
             if (overlayBtn != null) {
                 boolean ok = Build.VERSION.SDK_INT < 23
                         || android.provider.Settings.canDrawOverlays(MainActivity.this);
                 overlayBtn.setText(ok ? "对话气泡：已开启" : "开启对话气泡（悬浮窗权限）");
+            }
+            if (diagBtn != null && diagBtn.isEnabled()) {
+                diagBtn.setText("上传运行日志");
             }
             ui.postDelayed(this, 600);
         }
