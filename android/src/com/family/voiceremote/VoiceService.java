@@ -57,6 +57,8 @@ public class VoiceService extends Service {
     public static volatile boolean RUNNING = false;
     public static volatile String STATUS = "未启动";
     public static volatile String LOG = "";
+    public static volatile boolean KWS_OK = false;      // 唤醒模型是否加载成功
+    public static volatile String KWS_ERR = "";        // 失败原因，排障关键
     static volatile String CLIENT_ID = "";
 
     private volatile boolean stop = false;
@@ -97,12 +99,86 @@ public class VoiceService extends Service {
         if (left > 200) ui.postDelayed(wakeTimeout, left + 60);
     }
 
+    private static final int LOG_KEEP_CHARS = 12000;   // 内存里多留一些，上传诊断时用
+
     static void log(String s) {
         String t = new java.text.SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(new java.util.Date());
         String line = t + "  " + s;
         LOG = line + "\n" + LOG;
-        if (LOG.length() > 4000) LOG = LOG.substring(0, 4000);
+        if (LOG.length() > LOG_KEEP_CHARS) LOG = LOG.substring(0, LOG_KEEP_CHARS);
         Log.i(TAG, s);
+    }
+
+    /** 界面上只显示最近一段，避免一屏塞太多。 */
+    static String logTail(int n) {
+        String s = LOG;
+        return s.length() <= n ? s : s.substring(0, n);
+    }
+
+    /**
+     * 主界面「上传运行日志」：只在老人遇到问题时手动点，平时不产生任何上传。
+     * 打包内容：最近 12000 字运行日志 + 状态 + 唤醒模型结果 + 权限/机型信息。
+     * 不含录音，只含识别出来的文字（排障必需）。
+     */
+    public static void uploadDiag(final Context ctx) {
+        final Context app = ctx.getApplicationContext();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                SharedPreferences p = app.getSharedPreferences("cfg", Context.MODE_PRIVATE);
+                String host = p.getString("server", "192.168.1.204:3070").trim();
+                try {
+                    org.json.JSONObject j = new org.json.JSONObject();
+                    j.put("ts", System.currentTimeMillis());
+                    j.put("status", STATUS);
+                    j.put("running", RUNNING);
+                    j.put("kws_ok", KWS_OK);
+                    j.put("kws_err", KWS_ERR);
+                    j.put("log", LOG);
+                    j.put("server", host);
+                    j.put("fongmi_port", port(app, p));
+                    j.put("device", Build.MANUFACTURER + " " + Build.MODEL);
+                    j.put("android", Build.VERSION.RELEASE + " (" + Build.VERSION.SDK_INT + ")");
+                    j.put("apk", app.getPackageName());
+                    j.put("mic", checkPerm(app, android.Manifest.permission.RECORD_AUDIO));
+                    j.put("overlay", canOverlay(app));
+                    j.put("battery_free", batteryFree(app));
+                    String resp = post(host, "/diag", j.toString().getBytes("UTF-8"),
+                            "application/json", "", false);
+                    log("诊断已上传: " + resp);
+                } catch (Exception e) {
+                    log("诊断上传失败: " + e);
+                }
+            }
+        }, "diag").start();
+    }
+
+    private static boolean checkPerm(Context c, String perm) {
+        try {
+            return c.checkSelfPermission(perm) == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static boolean canOverlay(Context c) {
+        try {
+            if (Build.VERSION.SDK_INT < 23) return true;
+            return Settings.canDrawOverlays(c);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static boolean batteryFree(Context c) {
+        try {
+            if (Build.VERSION.SDK_INT < 23) return true;
+            android.os.PowerManager pm = (android.os.PowerManager)
+                    c.getSystemService(Context.POWER_SERVICE);
+            return pm != null && pm.isIgnoringBatteryOptimizations(c.getPackageName());
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /** 主界面上的“测试”按钮：不走麦克风，直接把文字发给网关验证链路。 */
@@ -279,6 +355,8 @@ public class VoiceService extends Service {
         }
         kws = new Kws();
         boolean kwsReady = kws.init(this);
+        KWS_OK = kwsReady;
+        KWS_ERR = kwsReady ? "" : String.valueOf(kws.lastError());
         STATUS = kwsReady ? "监听中（等唤醒词）" : "监听中";
         log(kwsReady ? "本地唤醒已启用" : "本地唤醒不可用，改由服务端按唤醒词判断");
 
