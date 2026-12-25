@@ -253,6 +253,7 @@ public class MainActivity extends Activity {
         save();
         if (VoiceService.RUNNING) {
             sp.edit().putBoolean("enabled", false).putBoolean("autostart", false).apply();
+            WatchdogReceiver.cancel(this);
             stopService(new Intent(this, VoiceService.class));
             statusView.setText("语音控制已关闭（开机不会自启）");
             return;
@@ -262,6 +263,7 @@ public class MainActivity extends Activity {
             return;
         }
         sp.edit().putBoolean("enabled", true).putBoolean("autostart", true).apply();
+        WatchdogReceiver.schedule(this);
         Intent i = new Intent(this, VoiceService.class);
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
         else startService(i);
