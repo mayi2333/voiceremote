@@ -53,6 +53,11 @@
             android:launchMode="singleInstance"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
+        <!-- 看门狗：AlarmManager 定时巡检，清后台清不掉它 -->
+        <receiver
+            android:name=".WatchdogReceiver"
+            android:exported="false" />
+
         <receiver
             android:name=".BootReceiver"
             android:exported="true"
