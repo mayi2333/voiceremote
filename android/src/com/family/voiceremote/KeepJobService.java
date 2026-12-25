@@ -29,7 +29,7 @@ public class KeepJobService extends JobService {
             if (sp.getBoolean("enabled", true) && sp.getBoolean("autostart", true)) {
                 if (!VoiceService.alive()) {
                     VoiceService.log("定时任务守护：服务不在了，拉起来");
-                    VoiceService.kick(getApplicationContext());
+                    VoiceService.kick(getApplicationContext(), "定时任务");
                 }
             }
         } catch (Throwable ignored) {
