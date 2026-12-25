@@ -104,7 +104,7 @@ public class VoiceService extends Service {
     }
 
     /**
-     * 带来源的拉起：日志里记下是谁叫的（解锁/看门狗/通知守护/无障碍/定时任务/开机/前台），
+     * 带来源的拉起：日志里记下是谁叫的（解锁/看门狗/通知守护/定时任务/开机/前台），
      * 清完后台看日志就能一眼知道是哪条路径把人拉起来的。
      */
     static void kick(Context ctx, String from) {
@@ -366,10 +366,10 @@ public class VoiceService extends Service {
     }
 
     /**
-     * 四条复活路径的自检摘要，随诊断日志一起上传。
+     * 复活路径的自检摘要，随诊断日志一起上传。
      *
-     * 排查「清完后台喊不醒」时最怕瞎猜：到底是无障碍没开、JobScheduler 被清、
-     * 还是闹钟被系统吞了？这里把能查到的都列出来。
+     * 排查「清完后台喊不醒」时最怕瞎猜：通知监听开没开、JobScheduler 还在不在、
+     * 服务是不是真的在收音？这里把能查到的都列出来。
      * 查不到的（比如闹钟是否还在队列）标 unknown，不硬编一个假的 true。
      */
     static String keepSummary(Context c) {
@@ -378,11 +378,6 @@ public class VoiceService extends Service {
             sb.append("job=").append(keepJobOk(c));
         } catch (Throwable t) {
             sb.append("job=?");
-        }
-        try {
-            sb.append(" a11y=").append(GuardService.enabled(c));
-        } catch (Throwable t) {
-            sb.append(" a11y=?");
         }
         try {
             sb.append(" notif=").append(notifyAccess(c));
@@ -689,8 +684,8 @@ public class VoiceService extends Service {
         worker.start();
         startHeartbeat();
         startSelfWatch();
-        // 服务起来就把三条复活路径都排上（幂等）：
-        // AlarmManager 看门狗、JobScheduler 周期任务；无障碍守护由系统自己绑定。
+        // 服务起来就把两条定时路径排上（幂等）：
+        // AlarmManager 看门狗、JobScheduler 周期任务；通知监听守护由系统自己绑定。
         WatchdogReceiver.schedule(this);
         KeepJobService.schedule(this);
         // START_REDELIVER_INTENT 而不是 STICKY：STICKY 重启时不给 Intent，
