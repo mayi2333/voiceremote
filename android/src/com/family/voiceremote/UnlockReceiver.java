@@ -32,7 +32,7 @@ public class UnlockReceiver extends BroadcastReceiver {
 
             VoiceService.log("解锁广播 " + a + "：检查语音服务");
             if (VoiceService.alive()) return;
-            VoiceService.kick(context);
+            VoiceService.kick(context, "解锁广播");
             WatchdogReceiver.schedule(context);
             KeepJobService.schedule(context);
         } catch (Throwable ignored) {
