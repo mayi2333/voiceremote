@@ -743,6 +743,8 @@ public class VoiceService extends Service {
         String action = j.optString("action", "none");
         String reply = j.optString("reply", "");
         String via = j.optString("via", "");
+        // 这一轮之后该继续听多久，由服务端下发（改 rules.json 即可，不用重装 APK）
+        long srvListen = j.optLong("listen_ms", 0);
         long cost = System.currentTimeMillis() - t0;
         log("听: " + text + " -> " + action + "（" + cost + "ms）");
 
@@ -758,7 +760,7 @@ public class VoiceService extends Service {
         if ("clarify".equals(action)) {
             // 反问之后老人会直接回答“第二个”，免喊窗口从现在重新计时
             wakeAt = System.currentTimeMillis();
-            wakeWindow = CLARIFY_MS;
+            wakeWindow = srvListen > 0 ? srvListen : CLARIFY_MS;
             armWakeTimeout();
             // 反问期间屏幕可能已经超时熄了，重新点亮，否则老人看不到「你说的是哪一个」
             try {
@@ -777,7 +779,7 @@ public class VoiceService extends Service {
             Overlay.show(this, reply.isEmpty() ? "我在" : reply, "请说指令");
             speak(reply.isEmpty() ? "我在" : reply);
             wakeAt = System.currentTimeMillis();
-            wakeWindow = WAKE_WINDOW_MS;
+            wakeWindow = srvListen > 0 ? srvListen : WAKE_WINDOW_MS;
             armWakeTimeout();
             return;
         }
@@ -803,9 +805,16 @@ public class VoiceService extends Service {
         // 执行前就关掉免唤醒窗口：影视一起来就会出声，之后任何窗口内收到的
         // 都只是电视对白，会被当成新指令（"乱回复"的主要来源）。
         // 需要连续说的场景只有「反问选哪一个」，那条分支自己会把窗口拉到 18 秒。
-        wakeAt = 0;
-        wakeWindow = WAKE_WINDOW_MS;
-        ui.removeCallbacks(wakeTimeout);
+        // 服务端说还要继续听（例如它又追问了一句），就别把窗口关掉
+        if (srvListen > 0) {
+            wakeAt = System.currentTimeMillis();
+            wakeWindow = srvListen;
+            armWakeTimeout();
+        } else {
+            wakeAt = 0;
+            wakeWindow = WAKE_WINDOW_MS;
+            ui.removeCallbacks(wakeTimeout);
+        }
         Overlay.show(this, reply.isEmpty() ? text : reply, text);
         // 「先回应，再执行」：立刻播报，别等端口探测/拉起影视那几秒才出声。
         // 老人听到「换到CCTV-1」就知道听到了，而不是盯着没反应的屏幕等。
