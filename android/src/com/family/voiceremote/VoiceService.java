@@ -721,6 +721,17 @@ public class VoiceService extends Service {
     }
 
     private void loop() {
+        // 进入新一轮收音前，先把「会话内标志」清干净。
+        //
+        // capturing / handling 是成员变量，用来让唤醒超时、本地应声知道
+        // 「老人正在说 / 上一句还在处理」。如果 loop() 异常退出（录音被抢、
+        // 看门狗重启收音），这两个标志可能停在 true —— 于是 wakeTimeout 每次
+        // 都以为「老人在说话」一直顺延，卡片永远不消失。
+        // 用户报的「弹窗不消失」，除了收起逻辑本身，这是第二条隐蔽路径。
+        capturing = false;
+        handling = false;
+        handlingEpoch = -1;
+
         int min = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         int bufSize = Math.max(min, SR / 5 * 2);
         try {
