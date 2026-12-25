@@ -54,7 +54,7 @@ public class RelayActivity extends Activity {
         boolean front = getIntent() != null && getIntent().getBooleanExtra("fongmi", false);
         if (front) {
             try {
-                Intent i = getPackageManager().getLaunchIntentForPackage("com.fongmi.android.tv");
+                Intent i = VoiceService.tvIntent(getPackageManager());
                 if (i != null) {
                     i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     startActivity(i);
