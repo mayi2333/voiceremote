@@ -253,17 +253,30 @@ AMBIGUOUS = {"play"}
 # 大模型路由状态：按模型记失败次数与冷却时间。
 # 主通道配额用尽（429）或持续超时后，进入指数退避冷却（30s→60s→…→600s），
 # 期间直接走备用通道，不让每句话都先白等主通道 6 秒。
-_llm_route = {"last_good": "", "fails": {}, "cool_until": {}, "lock": threading.Lock()}
+_llm_route = {"last_good": "", "fails": {}, "cool_until": {},
+              "primary_probe_at": 0.0, "lock": threading.Lock()}
 
 
 def _llm_order():
-    """挑模型顺序：按配置顺序（主通道在前），冷却中的排到最后。"""
+    """挑模型顺序。
+
+    核心目标是「快」：老人说完话最多能忍 1~2 秒。
+      - 上次成功的通道优先（通常就是能用的那条）；
+      - 主通道如果最近一直失败，就每 5 分钟才探一次（半开），别让每一句都先白等它超时；
+      - 冷却中的排到最后；全在冷却也还是按最早结束的试，别直接放弃。
+    """
     models = [LLM_MODEL] + [m for m in LLM_FALLBACK if m != LLM_MODEL]
     now = time.time()
     with _llm_route["lock"]:
-        healthy = [m for m in models if _llm_route["cool_until"].get(m, 0) <= now]
-        cooling = [m for m in models if _llm_route["cool_until"].get(m, 0) > now]
-        # 全都在冷却：也还是按「冷却最早结束」的试一个，别直接放弃
+        lg = _llm_route.get("last_good")
+        probe = _llm_route.get("primary_probe_at", 0)
+        order = list(models)
+        # 上次成功的是备用，且还没到探活时间：让备用先上，主通道排后面
+        if lg and lg != LLM_MODEL and now < probe:
+            order.remove(lg)
+            order.insert(0, lg)
+        healthy = [m for m in order if _llm_route["cool_until"].get(m, 0) <= now]
+        cooling = [m for m in order if _llm_route["cool_until"].get(m, 0) > now]
         cooling.sort(key=lambda m: _llm_route["cool_until"].get(m, 0))
         return healthy + cooling
 
@@ -273,10 +286,14 @@ def _llm_mark_fail(model, err):
     with _llm_route["lock"]:
         n = _llm_route["fails"].get(model, 0) + 1
         _llm_route["fails"][model] = n
+        is_quota = getattr(err, "code", None) == 429
         # 429 是配额用尽，冷却长一点；其它错（超时/连接）先短冷却，避免每句都白等
-        base = 120 if getattr(err, "code", None) == 429 else 20
+        base = 120 if is_quota else 20
         cool = min(600, base * (2 ** (n - 1)))
         _llm_route["cool_until"][model] = now + cool
+        if model == LLM_MODEL:
+            # 主通道刚失败：5 分钟内别再让它排在前面，直接用上次能用的备用
+            _llm_route["primary_probe_at"] = now + 300
         if _llm_route.get("last_good") == model:
             _llm_route["last_good"] = ""
 
@@ -288,13 +305,16 @@ def _llm_mark_ok(model):
         _llm_route["cool_until"][model] = 0.0
 
 
-def _llm_chat(payload, timeout=6):
+def _llm_chat(payload, timeout=6, count_fail=True):
     """统一的大模型调用：健康通道优先，失败自动切备用，按模型退避冷却 + 故障计数。
 
     之前每个调用点各写一遍 urlopen + 各自的 except：配额用尽（429）时所有请求都打在
     同一个死通道上，每次都白等失败，而且只有 llm_intent 会计数告警。
     现在统一走这里：单次总耗时受 timeout 约束（切换后剩余预算不够就不再试），
     成功清零计数；全部失败才计数并告警。
+
+    count_fail=False 用于开机预热：那种失败不该触发「大模型不可用」的运维告警
+    （那时候还没有任何老人真实请求）。
     """
     if not LLM_KEY:
         return None
@@ -321,14 +341,16 @@ def _llm_chat(payload, timeout=6):
             if model != _llm_route.get("last_good") and model != LLM_MODEL:
                 print("[llm] fallback -> %s" % model, flush=True)
             _llm_mark_ok(model)
-            _note_llm_ok()
+            if count_fail:
+                _note_llm_ok()
             return data
         except Exception as e:  # noqa: BLE001
             last_err = e
             print("[llm] %s err %r" % (model, e), flush=True)
             _llm_mark_fail(model, e)
             continue
-    _note_llm_fail(last_err)
+    if count_fail:
+        _note_llm_fail(last_err)
     return None
 
 
@@ -369,10 +391,13 @@ def llm_intent(text, ctx=None):
 
 # ---------------------------------------------------------------- 多轮澄清
 # 意图不明确时（片名像好几部、或只知道大概），先反问一句，再按老人的回答落定。
-# 记忆按设备保存，25 秒内有效；回答可以是“第二个”“后面那个”“就是它”，
+# 记忆按设备保存，90 秒内有效（比端上 30 秒的收音窗口长，避免老人慢半拍回答时上下文已过期）；
+# 回答可以是“第二个”“后面那个”“就是它”，
 # 拿不准时交给大模型在候选项里挑。
 _pending = {}
-PENDING_TTL = 25.0
+# 必须比 clarify_listen_ms（默认 30 秒）长：端上会一直收音到 30 秒，
+# 如果这里 25 秒就过期，老人在第 26~30 秒回答时上下文没了，只能被回「没听清」。
+PENDING_TTL = 90.0
 _ORD_NUM = {"一": 0, "1": 0, "二": 1, "2": 1, "两": 1, "三": 2, "3": 2}
 # 只认“整句就是在挑第几个”，避免“看中央一台”里的“一”被当成选项序号
 _SHORT_ORD = re.compile(
@@ -428,6 +453,8 @@ def _ask_genre(client, movie=None, ep=0):
 
 def _pick_option(text, titles):
     """判断老人这句话是“选第几个 / 是 / 不是 / 直接说片名”。返回 (kind, index)。"""
+    if not titles:
+        return "none", -1
     t = clean_text(text)
     if not t:
         return "none", -1
@@ -545,7 +572,12 @@ _GUIDE_FALLBACK = [
 
 
 def warm_guides():
-    """开机让模型生成一批口语追问，现场零延迟取用。失败就用内置的几句。"""
+    """开机让模型生成一批口语追问，现场零延迟取用。失败就用内置的几句。
+
+    顺带起一个副作用：它是开机后第一个真实的大模型请求，主通道能不能用
+    在这里就知道了 —— 不能用就把 primary_probe_at 推到 5 分钟后，
+    老人第一句话直接走备用，不用先白等 6 秒超时。
+    """
     global _guide_pool
     items = []
     if LLM_KEY:
@@ -556,7 +588,8 @@ def warm_guides():
         try:
             data = _llm_chat({"temperature": 0.8, "max_tokens": 800,
                               "messages": [{"role": "system", "content": sys_p},
-                                           {"role": "user", "content": "生成8句"}]}, 12)
+                                           {"role": "user", "content": "生成8句"}]}, 12,
+                             count_fail=False)
             if not data:
                 raise RuntimeError("no data")
             m0 = data["choices"][0]["message"]
@@ -722,6 +755,10 @@ def _intent(text, ctx=None, client=None, skip_wake=False):
                 out = _play_result(got)
                 out.update({"via": "clarify", "conf": 1.0, "woke": True})
                 return out
+            # 选中了但片源临时取不到：必须在这里收尾，不能掉下去把「第二个」当片名搜
+            return {"action": "none", "target": "",
+                    "reply": "这个暂时放不了，您换一个说",
+                    "via": "clarify-fail", "conf": 0.0, "woke": True}
         elif kind == "deny":
             # 「不是这个」：别把会话直接掐断，继续问 —— 换成问类型，第二轮再定
             return _ask_genre(client, p.get("movie"), p.get("ep") or 0)
@@ -729,11 +766,16 @@ def _intent(text, ctx=None, client=None, skip_wake=False):
             # 回答既不是选项也不是明确指令：保留上下文继续追问，
             # 不要一断了之（之前这里直接 pop 掉，会话就没了）
             np_ = (ctx or {}).get("now_playing") or {}
-            if not (np_.get("title") and not np_.get("paused")):
+            playing = bool(np_.get("title")) and not np_.get("paused")
+            if not playing:
                 return {"action": "clarify", "target": "",
                         "options": [o["title"] for o in p["options"]],
                         "reply": next_guide(), "via": "guide", "conf": 0.0, "woke": True}
+            # 电视正在播、老人这句又不像回答：多半是电视里的对白被收进来了。
+            # 绝不能把这句话当片名去搜（那是「乱回复」），安静收掉并对齐到本轮结束。
             _pending.pop(client, None)
+            return {"action": "none", "target": "", "reply": "",
+                    "via": "clarify-ignore", "conf": 0.0, "woke": True}
 
     raw = rules.channel_alias(raw)
 
