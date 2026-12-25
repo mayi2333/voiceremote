@@ -98,9 +98,24 @@ public class VoiceService extends Service {
         return t > 0 && now - t < 20000;
     }
 
-    /** 拉起语音服务（看门狗 / 开机 / 回到前台 / 各类守护服务共用）。 */
+    /** 拉起语音服务（看门狗 / 开机 / 解锁 / 回到前台 / 各类守护服务共用）。 */
     static void kick(Context ctx) {
         Context app = ctx.getApplicationContext();
+        // targetSdk < 26 时，后台 startService 不受 Android 8.0 后台服务限制，
+        // 这是最稳的一条（没有 startForegroundService 的 5 秒死线）。
+        boolean legacy = true;
+        try {
+            legacy = app.getApplicationInfo().targetSdkVersion < 26;
+        } catch (Throwable ignored) {
+        }
+        if (legacy) {
+            try {
+                app.startService(new Intent(app, VoiceService.class).setAction("kick"));
+                return;
+            } catch (Throwable t) {
+                log("拉起服务失败(legacy): " + t);
+            }
+        }
         try {
             Intent svc = new Intent(app, VoiceService.class);
             svc.setAction("kick");
@@ -300,6 +315,9 @@ public class VoiceService extends Service {
                     j.put("mic", checkPerm(app, android.Manifest.permission.RECORD_AUDIO));
                     j.put("overlay", canOverlay(app));
                     j.put("battery_free", batteryFree(app));
+                    // 四条复活路径的当前状态：下次看日志就能知道哪扇门是开的，
+                    // 不用再猜「为什么清完后台没反应」。
+                    j.put("keep", keepSummary(app));
                     String resp = post(host, "/diag", j.toString().getBytes("UTF-8"),
                             "application/json", "", false);
                     log("诊断已上传: " + resp);
@@ -334,6 +352,83 @@ public class VoiceService extends Service {
                     c.getSystemService(Context.POWER_SERVICE);
             return pm != null && pm.isIgnoringBatteryOptimizations(c.getPackageName());
         } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * 四条复活路径的自检摘要，随诊断日志一起上传。
+     *
+     * 排查「清完后台喊不醒」时最怕瞎猜：到底是无障碍没开、JobScheduler 被清、
+     * 还是闹钟被系统吞了？这里把能查到的都列出来。
+     * 查不到的（比如闹钟是否还在队列）标 unknown，不硬编一个假的 true。
+     */
+    static String keepSummary(Context c) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            sb.append("job=").append(keepJobOk(c));
+        } catch (Throwable t) {
+            sb.append("job=?");
+        }
+        try {
+            sb.append(" a11y=").append(GuardService.enabled(c));
+        } catch (Throwable t) {
+            sb.append(" a11y=?");
+        }
+        try {
+            sb.append(" notif=").append(notifyAccess(c));
+        } catch (Throwable t) {
+            sb.append(" notif=?");
+        }
+        try {
+            sb.append(" alive=").append(alive());
+        } catch (Throwable t) {
+            sb.append(" alive=?");
+        }
+        // 是否已经把本应用设成默认桌面：设为桌面后「解锁到桌面」就是最可靠的拉起时机
+        try {
+            sb.append(" home=").append(isOurHome(c));
+        } catch (Throwable t) {
+            sb.append(" home=?");
+        }
+        return sb.toString();
+    }
+
+    /** 当前默认桌面是不是本应用。 */
+    static boolean isOurHome(Context c) {
+        try {
+            Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
+            android.content.pm.ResolveInfo ri = c.getPackageManager()
+                    .resolveActivity(i, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY);
+            return ri != null && ri.activityInfo != null
+                    && c.getPackageName().equals(ri.activityInfo.packageName);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** JobScheduler 里我们的周期任务还在不在、周期对不对。 */
+    private static String keepJobOk(Context c) {
+        try {
+            if (Build.VERSION.SDK_INT < 24) return "n/a";
+            android.app.job.JobScheduler js = (android.app.job.JobScheduler)
+                    c.getSystemService(Context.JOB_SCHEDULER_SERVICE);
+            if (js == null) return "?";
+            android.app.job.JobInfo ji = js.getPendingJob(7101);
+            if (ji == null) return "missing";
+            return ji.getIntervalMillis() == 15 * 60 * 1000L ? "ok" : "wrongInterval";
+        } catch (Throwable t) {
+            return "err";
+        }
+    }
+
+    /** 通知监听权限是否已开。 */
+    private static boolean notifyAccess(Context c) {
+        try {
+            String s = Settings.Secure.getString(c.getContentResolver(),
+                    "enabled_notification_listeners");
+            return s != null && s.contains(c.getPackageName());
+        } catch (Throwable t) {
             return false;
         }
     }
