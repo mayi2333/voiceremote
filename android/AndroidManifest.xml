@@ -12,12 +12,19 @@
     -->
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="25" />
 
+    <!-- 权限只留真正用到的：
+         INTERNET            访问网关做识别/合成
+         RECORD_AUDIO        常驻收音 + 唤醒词
+         FOREGROUND_SERVICE  前台服务（Android 9 起后台不能碰麦克风，必须前台服务）
+         WAKE_LOCK           持 partial wakelock，息屏后继续收音
+         SYSTEM_ALERT_WINDOW 对话气泡
+         RECEIVE_BOOT_COMPLETED  开机自启
+         REQUEST_IGNORE_BATTERY_OPTIMIZATIONS  申请电池优化白名单
+         已删：FOREGROUND_SERVICE_MICROPHONE / POST_NOTIFICATIONS 是 Android 13/14 才要的，
+         本机 Android 9 + targetSdk 25 根本用不到；MODIFY_AUDIO_SETTINGS 代码里没用（只调音量，不需要它）。 -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
@@ -66,27 +73,12 @@
             android:name=".WatchdogReceiver"
             android:exported="false" />
 
-        <!-- 无障碍守护：进程被杀后系统会自动重绑这个服务，借此把语音服务拉回来。
-             配置走 res/xml（aapt2 compile + link 已支持），有些 ROM 只认 XML 里声明的服务。 -->
-        <service
-            android:name=".GuardService"
-            android:exported="true"
-            android:label="语音遥控守护"
-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
-            <intent-filter>
-                <action android:name="android.accessibilityservice.AccessibilityService" />
-            </intent-filter>
-            <meta-data
-                android:name="android.accessibilityservice"
-                android:resource="@xml/accessibility_service_config" />
-        </service>
-
         <!-- 解锁即醒：最关键的一条恢复路径。
              targetSdk=25 时 ACTION_USER_PRESENT 可以静态注册（该限制只约束 targetSdk>=26），
              解锁瞬间系统就会拉起本进程 —— 不依赖常驻、不依赖闹钟。
 
              注意：SCREEN_ON/SCREEN_OFF 在 AOSP 里带 FLAG_RECEIVER_REGISTERED_ONLY，
-             静态注册永远收不到，所以不写在这里；亮屏事件由 GuardService 动态注册兜底。 -->
+             静态注册永远收不到，所以不写在这里（解锁一定会伴随 USER_PRESENT）。 -->
         <receiver
             android:name=".UnlockReceiver"
             android:exported="true"
