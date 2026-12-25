@@ -557,6 +557,14 @@ def _wake_residue(t, thr=0.7):
 
 
 def intent(text, ctx=None, client=None, skip_wake=False):
+    r = _intent(text, ctx, client, skip_wake)
+    # 把「播放器在不在」带给 resolve：它据此决定发 control 还是点一下画面
+    if isinstance(r, dict) and isinstance(ctx, dict):
+        r["_player"] = ctx.get("player")
+    return r
+
+
+def _intent(text, ctx=None, client=None, skip_wake=False):
     if skip_wake:
         # 端上 KWS 已确认唤醒，音频里本来就听不到唤醒词，不能再要求前缀
         raw = clean_text(text)
@@ -1146,7 +1154,13 @@ def recommend_pick(movie=False, genre="", ep=0, tries=2):
 
 
 # ---------------------------------------------------------------- 执行解析
-EXEC_ACTIONS = {"live_channel", "open_live", "next_channel", "search_vod", "resume_last", "recommend"}
+EXEC_ACTIONS = {"live_channel", "open_live", "next_channel", "search_vod", "resume_last",
+                "recommend", "play", "pause", "next", "prev"}
+
+
+def _no_player(r):
+    """播放器还没起来吗？None=不知道（别乱判），False=确实没有。"""
+    return r.get("_player") is False
 
 
 def resolve(r, client=None):
@@ -1160,6 +1174,14 @@ def resolve(r, client=None):
         # 多轮澄清已经锁定具体片源，不能再搜一次（会选到别的）
         return r
     if a not in EXEC_ACTIONS:
+        return r
+
+    # 播放器还没起来（老人在详情页看到卡片、或刚点进去还没起播）时说「播放」：
+    # 这时发 control 是空操作 —— 播放器不存在，FongMi 那边直接 return，
+    # 表现就是「小团说开始播放，但什么都没发生」。改成点一下画面把播放器唤起来。
+    if a in ("play", "pause", "next", "prev") and _no_player(r):
+        r.update({"action": "tap_play", "reply": "好，我点一下",
+                  "via": "no-player", "conf": 0.8})
         return r
     if a == "live_channel":
         ch = find_channel(r.get("target") or "")
@@ -1207,6 +1229,11 @@ def resolve(r, client=None):
                       "reply": "给你放" + got["title"]})
             return r
         r.update({"action": "none", "reply": rules.reply("recommend_none")})
+        return r
+    # 播放控制类（play/pause/next/prev）不需要片名，已经在上面处理过，
+    # 绝不能落到这里被「空 target → 没找到」拦掉（之前把它们加进 EXEC_ACTIONS
+    # 之后，播放中/暂停中再说「播放」「暂停」全被回成「没找到这个节目」）。
+    if a in ("play", "pause", "next", "prev"):
         return r
     # 老人已经在本机看到播放画面、说「下一集」时，target 是空的，
     # 绝不能拿空 target 去满网搜（会白等 3 秒还可能搜到别的剧）。
@@ -1688,11 +1715,16 @@ def build_ctx(state_obj=None, header=None):
             now = json.loads(urllib.parse.unquote(header))
         except Exception:  # noqa: BLE001
             now = None
-    ctx = {"now_playing": None, "last_watch": None, "state_known": False}
+    ctx = {"now_playing": None, "last_watch": None, "state_known": False,
+           "player": None}
     if isinstance(now, dict):
         # App 只在自己能连上影视时才上报 /media；没上报就是「不知道」，
         # 不能当成「没在播」——端口还没探到时说「下一集」会被误回「现在没在放」。
         ctx["state_known"] = "state" in now
+        # player=False 表示影视开着但播放器还没起（例如刚点进详情、底下弹出一张卡片）。
+        # 这时说"播放"不能发 control（没播放器可控制，等于没反应），要改发"点一下画面"。
+        pv = now.get("player")
+        ctx["player"] = None if pv is None else bool(pv)
         title = (now.get("title") or "").strip()
         try:
             st = int(now.get("state") or 0)
