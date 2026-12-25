@@ -168,11 +168,14 @@ public class MainActivity extends Activity {
         root.addView(label("最近动作", d));
         ScrollView scroll = new ScrollView(this);
         logView = new TextView(this);
-        logView.setTextSize(13);
+        // 日志区放大：老人/我们自己看日志都靠它，字大一点、行距松一点
+        logView.setTextSize(15);
+        logView.setLineSpacing(6f * d, 1f);
+        logView.setTextIsSelectable(true);
         logView.setText("");
         scroll.addView(logView);
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 2.2f);
         root.addView(scroll, slp);
 
         setContentView(root);
