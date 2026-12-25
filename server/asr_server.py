@@ -297,12 +297,20 @@ _ANY_RE = re.compile(r"随便|都行|都可以|你看着办|你定|你挑|哪个
 _YES_RE = re.compile(r"^(对|是|是的|好啊|好|行|嗯|可以|要得|就这个|就是这个|没错|中)")
 
 
-def _pending_set(client, options, kind, ep=0):
+def _pending_set(client, options, kind, ep=0, movie=None):
+    """记一次「待老人回答」的上下文。
+
+    kind:
+      - "vod"    : 候选是具体片子，等他选第几个
+      - "genre"  : 候选是类型（战争/农村/…），等他挑一类
+    movie 只在 kind="genre" 时用：他到底要电影还是电视剧。
+    """
     if not client:
         return
     _pending[client] = {
         "options": [{"title": o["item"]["title"], "item": o["item"]} for o in options],
-        "kind": kind, "ep": ep, "ts": time.time()}
+        "kind": kind, "ep": ep, "movie": movie, "ts": time.time(),
+        "round": 1}
 
 
 def _pending_get(client):
@@ -315,11 +323,34 @@ def _pending_get(client):
     return p
 
 
+# 老人说想看某类但没说清哪一部时，用这些类型去问第二轮
+GENRE_TITLES = ["战争", "农村", "家庭", "年代", "古装", "谍战", "喜剧"]
+_GENRE_WORD = {
+    "战争": "打仗的", "农村": "农村的", "家庭": "家长里短的", "年代": "年代戏",
+    "古装": "古装的", "谍战": "破案的", "喜剧": "搞笑的",
+}
+
+
+def _ask_genre(client, movie=None, ep=0):
+    """不知道他想看什么时，先问类型（第二轮再问哪一部）。"""
+    opts = [{"title": g, "item": {"title": g, "genre": g}} for g in GENRE_TITLES]
+    _pending_set(client, opts, "genre", ep, movie=movie)
+    return {"action": "clarify", "target": "", "options": GENRE_TITLES,
+            "reply": "您想看哪一类？打仗的、农村的、还是搞笑的？",
+            "via": "guide", "conf": 0.0, "woke": True}
+
+
 def _pick_option(text, titles):
     """判断老人这句话是“选第几个 / 是 / 不是 / 直接说片名”。返回 (kind, index)。"""
     t = clean_text(text)
     if not t:
         return "none", -1
+    # 候选项是「类型」时，老人说的是"搞笑的/破案的/家长里短的"这类口语，
+    # 拼音对不上"喜剧/谍战/家庭"，得先按别名归一再比。
+    if titles and titles[0] in GENRE_TITLES:
+        g = _genre_of(t)
+        if g and g in titles:
+            return "pick", titles.index(g)
     if _DENY_RE.match(t):
         return "deny", -1
     if _ANY_RE.search(t):
@@ -581,12 +612,24 @@ def intent(text, ctx=None, client=None, skip_wake=False):
         kind, idx = ("none", -1) if is_new_cmd else _pick_option(
             ans, [o["title"] for o in p["options"]])
         if kind in ("pick", "yes", "any"):
-            _pending.pop(client, None)
-            # any（随便放一个）：从候选里挑一个能播的
             if kind == "any":
                 idx = 0
             elif kind == "yes":
                 idx = 0
+            # 上一轮问的是「想看哪一类」：这一轮挑中的是类型，去推荐池取一部
+            if p.get("kind") == "genre":
+                gname = p["options"][idx]["title"]
+                _pending.pop(client, None)
+                got = recommend_pick(bool(p.get("movie")), gname, p.get("ep") or 0)
+                if got:
+                    save_last_watch(got)
+                    out = _play_result(got)
+                    out.update({"via": "clarify-genre", "conf": 1.0, "woke": True,
+                                "reply": "给你放" + got["title"]})
+                    return out
+                return {"action": "none", "target": "", "reply": rules.reply("recommend_none"),
+                        "via": "clarify-genre", "conf": 0.0, "woke": True}
+            _pending.pop(client, None)
             item = p["options"][idx]["item"]
             got = _materialize(item, p.get("ep") or 0)
             if got:
@@ -595,11 +638,16 @@ def intent(text, ctx=None, client=None, skip_wake=False):
                 out.update({"via": "clarify", "conf": 1.0, "woke": True})
                 return out
         elif kind == "deny":
-            _pending.pop(client, None)
-            return {"action": "dismiss", "target": "", "reply": "好，你再说看哪个",
-                    "via": "clarify-deny", "conf": 1.0, "woke": True}
+            # 「不是这个」：别把会话直接掐断，继续问 —— 换成问类型，第二轮再定
+            return _ask_genre(client, p.get("movie"), p.get("ep") or 0)
         else:
-            # 回答不像选项：当成新指令继续往下判
+            # 回答既不是选项也不是明确指令：保留上下文继续追问，
+            # 不要一断了之（之前这里直接 pop 掉，会话就没了）
+            np_ = (ctx or {}).get("now_playing") or {}
+            if not (np_.get("title") and not np_.get("paused")):
+                return {"action": "clarify", "target": "",
+                        "options": [o["title"] for o in p["options"]],
+                        "reply": next_guide(), "via": "guide", "conf": 0.0, "woke": True}
             _pending.pop(client, None)
 
     raw = rules.channel_alias(raw)
@@ -659,8 +707,7 @@ def intent(text, ctx=None, client=None, skip_wake=False):
         # 模型也没给出结论：这些词句不可能是片名，别去搜片，直接追问一句
         npd = (ctx or {}).get("now_playing") or {}
         if not (npd.get("title") and not npd.get("paused")):
-            return {"action": "clarify", "target": "", "reply": next_guide(),
-                    "via": "guide", "conf": 0.0}
+            return _ask_genre(client, None, parse_episode(raw))
         return {"action": "none", "target": "", "reply": "", "via": "none", "conf": 0.0}
 
     if tgt and len(tgt) >= 2 and wants and best_conf < 0.95 and not looks_live(tgt):
@@ -679,8 +726,7 @@ def intent(text, ctx=None, client=None, skip_wake=False):
     if _vague(raw):
         np0 = (ctx or {}).get("now_playing") or {}
         if not (np0.get("title") and not np0.get("paused")):
-            return {"action": "clarify", "target": "", "reply": next_guide(),
-                    "via": "guide", "conf": 0.0}
+            return _ask_genre(client, None, parse_episode(raw))
 
     # 裸片名（没有「看/放/播」）优先于弱指令匹配：
     # 「西游记」对「下一集」0.71、「亮剑」对「暂停」0.67 都是假命中；
@@ -754,9 +800,9 @@ def intent(text, ctx=None, client=None, skip_wake=False):
         np_ = (ctx or {}).get("now_playing") or {}
         playing = bool(np_.get("title")) and not np_.get("paused")
         if not playing:
-            # 从开机预生成的语池里取一句（零延迟），不再现场调模型。
-            return {"action": "clarify", "target": "", "reply": next_guide(),
-                    "via": "guide", "conf": round(best_conf, 2)}
+            # 完全没听懂：不要只说一句「没听清」就完事，直接进第二轮问类型，
+            # 老人只要挑一个「打仗的/农村的」就能落地 —— 这才是多轮对话。
+            return _ask_genre(client, None, parse_episode(raw))
     return {"action": "none", "target": "", "reply": "", "via": "none", "conf": round(best_conf, 2)}
 
 
@@ -1512,6 +1558,22 @@ def cast_step(lw, cfg):
             "position": -1}
 
 
+def _listen_ms(r):
+    """这一轮回复之后，端上应该继续收音多久（毫秒）。
+
+    以前这个时长写死在 APK 里（CLARIFY_MS 等），改一次对话体验就得重新打包安装。
+    现在由服务端下发，改 rules.json 就能调。
+    """
+    a = r.get("action")
+    cfg = rules.load()
+    if a == "clarify":
+        # 反问之后要给老人足够时间想、组织语言（默认 30 秒）
+        return int(cfg.get("clarify_listen_ms") or 30000)
+    if a == "wake_only":
+        return int(cfg.get("wake_listen_ms") or 6500)
+    return int(cfg.get("cmd_listen_ms") or 6500)
+
+
 def steps(r):
     """给 APK 的步骤；歧义已在 intent 阶段由模型结合状态判定。"""
     return rules.steps_for(r)
@@ -1875,6 +1937,7 @@ class H(BaseHTTPRequestHandler):
             host = self.headers.get("Host") or "127.0.0.1:%d" % PORT
             r["config_url"] = "http://%s/tvbox.json" % host
             r["steps"] = steps(r)
+            r["listen_ms"] = _listen_ms(r)
             log_turn(j.get("text", ""), r, ctx, {"src": "intent"})
             return self._send(r)
         if u.path in ("/asr", "/voice"):
@@ -1916,7 +1979,8 @@ class H(BaseHTTPRequestHandler):
             r["config_url"] = "http://%s/tvbox.json" % host
             r["steps"] = steps(r)
             r.update({"text": text, "dur": round(dur, 2), "asr_ms": int((t2 - t1) * 1000),
-                      "intent_ms": int((t3 - t2) * 1000), "ms": int((t3 - t0) * 1000)})
+                      "intent_ms": int((t3 - t2) * 1000), "ms": int((t3 - t0) * 1000),
+                      "listen_ms": _listen_ms(r)})
             log_turn(text, r, ctx, {"asr_ms": r.get("asr_ms"), "dur": dur})
             print("[voice] %.1fs %r -> %s/%s url=%s via=%s %dms" % (
                 dur, text, r.get("action"), r.get("target", ""),
