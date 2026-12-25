@@ -25,8 +25,10 @@ public class GuardService extends AccessibilityService {
     protected void onServiceConnected() {
         super.onServiceConnected();
         INSTANCE = this;
+        lastCheck = 0;      // 重连后立刻允许第一次检查，不用等 20 秒
         try {
-            // 配置写在这里而不是 res/xml：APK 是 aapt2+javac 直编，没有编 res 的流程。
+            // 配置的主副本在 res/xml/accessibility_service_config.xml（manifest 里 meta-data 引用）；
+            // 这里再 set 一次是为了老 ROM 兜底 —— 有些机器只认运行时设置。
             android.accessibilityservice.AccessibilityServiceInfo info =
                     new android.accessibilityservice.AccessibilityServiceInfo();
             info.eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED;
