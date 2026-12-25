@@ -2,7 +2,7 @@ FROM python:3.12-slim
 
 # 只装推理所需的三个包，镜像约 250MB
 RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple \
-    sherpa-onnx numpy pypinyin
+    sherpa-onnx numpy pypinyin edge-tts
 
 WORKDIR /app
 COPY server/asr_server.py /app/asr_server.py
