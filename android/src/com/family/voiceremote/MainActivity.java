@@ -10,6 +10,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
@@ -27,6 +28,8 @@ public class MainActivity extends Activity {
     private TextView statusView;
     private TextView logView;
     private Button toggle;
+    private ScrollView logScroll;
+    private String logShown = "";
     private Button overlayBtn;
     private Button diagBtn;
     private SharedPreferences sp;
@@ -38,114 +41,83 @@ public class MainActivity extends Activity {
         sp = getSharedPreferences("cfg", MODE_PRIVATE);
 
         float d = getResources().getDisplayMetrics().density;
-        int pad = (int) (16 * d);
+        int pad = (int) (12 * d);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(pad, pad, pad, pad);
 
+        // 标题与状态并成一行，把竖向空间留给下面的日志
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+
         TextView title = new TextView(this);
         title.setText("语音遥控");
-        title.setTextSize(26);
-        root.addView(title);
+        title.setTextSize(19);
+        head.addView(title);
 
         statusView = new TextView(this);
-        statusView.setTextSize(15);
-        statusView.setPadding(0, (int) (8 * d), 0, (int) (12 * d));
+        statusView.setTextSize(13);
+        statusView.setPadding((int) (12 * d), 0, 0, 0);
         statusView.setText("未启动");
-        root.addView(statusView);
+        head.addView(statusView);
+        root.addView(head);
 
-        root.addView(label("语音服务地址（IP:端口）", d));
+        // 地址与端口并成一行：地址 2/3，端口 1/3
+        LinearLayout rowAddr = new LinearLayout(this);
+        rowAddr.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.topMargin = (int) (8 * d);
+        rowAddr.setLayoutParams(rlp);
+
         serverBox = new EditText(this);
         serverBox.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         serverBox.setText(sp.getString("server", "192.168.1.204:3070"));
-        root.addView(serverBox);
+        serverBox.setTextSize(13);
+        serverBox.setHint("服务地址");
+        rowAddr.addView(serverBox, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 2f));
 
-        root.addView(label("FongMi 端口（留空自动探测 9978-9998）", d));
         fongmiBox = new EditText(this);
         fongmiBox.setInputType(InputType.TYPE_CLASS_NUMBER);
         fongmiBox.setText(sp.getString("fongmi", ""));
-        root.addView(fongmiBox);
+        fongmiBox.setTextSize(13);
+        fongmiBox.setHint("端口");
+        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        flp.leftMargin = (int) (8 * d);
+        rowAddr.addView(fongmiBox, flp);
+        root.addView(rowAddr);
 
-
-        toggle = new Button(this);
-        toggle.setText("开启语音控制");
-        toggle.setTextSize(20);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, (int) (64 * d));
-        lp.topMargin = (int) (16 * d);
+        // 按钮压成两列三行，高度统一 44dp，把剩下的高度全给日志
+        LinearLayout row1 = buttonRow(d);
+        toggle = addButton(row1, "开启语音控制", d);
         toggle.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 onToggle();
             }
         });
-        root.addView(toggle, lp);
-
-        Button oneKey = new Button(this);
-        oneKey.setText("一键完成所有授权");
-        oneKey.setTextSize(16);
-        LinearLayout.LayoutParams klp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, (int) (56 * d));
-        klp.topMargin = (int) (10 * d);
+        Button oneKey = addButton(row1, "一键授权", d);
         oneKey.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 startOneKeyAuth();
             }
         });
-        root.addView(oneKey, klp);
+        root.addView(row1);
 
-        overlayBtn = new Button(this);
-        overlayBtn.setText("开启对话气泡（悬浮窗权限）");
-        overlayBtn.setTextSize(14);
-        LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, (int) (48 * d));
-        olp.topMargin = (int) (8 * d);
+        LinearLayout row2 = buttonRow(d);
+        overlayBtn = addButton(row2, "对话气泡", d);
         overlayBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 openOverlaySetting();
             }
         });
-        root.addView(overlayBtn, olp);
-
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (int) (52 * d));
-        lp.topMargin = (int) (10 * d);
-        row.setLayoutParams(lp);
-
-        Button t1 = new Button(this);
-        t1.setText("测 下一集");
-        t1.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                save();
-                VoiceService.testText(MainActivity.this, "下一集");
-            }
-        });
-        row.addView(t1, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-
-        Button t2 = new Button(this);
-        t2.setText("测 中央一台");
-        t2.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                save();
-                VoiceService.testText(MainActivity.this, "看中央一台");
-            }
-        });
-        row.addView(t2, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-        root.addView(row);
-
-        // 只在有问题时手动点：把最近运行日志打包发给网关，平时不产生任何上传
-        diagBtn = new Button(this);
-        diagBtn.setText("上传运行日志");
-        diagBtn.setTextSize(14);
-        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, (int) (44 * d));
-        dlp.topMargin = (int) (8 * d);
+        diagBtn = addButton(row2, "上传日志", d);
         diagBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -157,25 +129,45 @@ public class MainActivity extends Activity {
                     @Override
                     public void run() {
                         diagBtn.setEnabled(true);
-                        diagBtn.setText("上传运行日志");
+                        diagBtn.setText("上传日志");
                         statusView.setText("日志已上传，可以让小团看问题了");
                     }
                 }, 2600);
             }
         });
-        root.addView(diagBtn, dlp);
+        root.addView(row2);
 
-        root.addView(label("最近动作", d));
+        LinearLayout row3 = buttonRow(d);
+        Button t1 = addButton(row3, "测 下一集", d);
+        t1.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                save();
+                VoiceService.testText(MainActivity.this, "下一集");
+            }
+        });
+        Button t2 = addButton(row3, "测 中央一台", d);
+        t2.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                save();
+                VoiceService.testText(MainActivity.this, "看中央一台");
+            }
+        });
+        root.addView(row3);
+
+        root.addView(label("最近动作（长按可复制）", d));
         ScrollView scroll = new ScrollView(this);
+        logScroll = scroll;
         logView = new TextView(this);
-        // 日志区放大：老人/我们自己看日志都靠它，字大一点、行距松一点
+        // 日志区吃掉全部剩余空间，不再被上面的控件挤成一行半
         logView.setTextSize(15);
-        logView.setLineSpacing(6f * d, 1f);
+        logView.setLineSpacing(7f * d, 1f);
         logView.setTextIsSelectable(true);
         logView.setText("");
         scroll.addView(logView);
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 2.2f);
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
         root.addView(scroll, slp);
 
         setContentView(root);
@@ -191,19 +183,56 @@ public class MainActivity extends Activity {
         return t;
     }
 
+    /** 一行两列按钮，统一高度 46dp，省出竖向空间给日志。 */
+    private LinearLayout buttonRow(float d) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = (int) (8 * d);
+        row.setLayoutParams(lp);
+        return row;
+    }
+
+    private Button addButton(LinearLayout row, String text, float d) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextSize(15);
+        b.setAllCaps(false);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, (int) (46 * d), 1f);
+        if (row.getChildCount() > 0) lp.leftMargin = (int) (8 * d);
+        row.addView(b, lp);
+        return b;
+    }
+
     private final Runnable tick = new Runnable() {
         @Override
         public void run() {
             statusView.setText(VoiceService.STATUS);
-            logView.setText(VoiceService.logTail(4000));
+            // 日志只在内容变化时才刷新，且保留当前滚动位置：
+            // 之前每 600ms 无条件 setText，会把老人正在看的旧记录顶回去。
+            String cur = VoiceService.logTail(4000);
+            if (!cur.equals(logShown)) {
+                logShown = cur;
+                final int keepY = logScroll == null ? 0 : logScroll.getScrollY();
+                logView.setText(cur);
+                if (logScroll != null) {
+                    logScroll.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            logScroll.scrollTo(0, keepY);
+                        }
+                    });
+                }
+            }
             toggle.setText(VoiceService.RUNNING ? "关闭语音控制" : "开启语音控制");
             if (overlayBtn != null) {
                 boolean ok = Build.VERSION.SDK_INT < 23
                         || android.provider.Settings.canDrawOverlays(MainActivity.this);
-                overlayBtn.setText(ok ? "对话气泡：已开启" : "开启对话气泡（悬浮窗权限）");
+                overlayBtn.setText(ok ? "对话气泡 已开" : "对话气泡");
             }
             if (diagBtn != null && diagBtn.isEnabled()) {
-                diagBtn.setText("上传运行日志");
+                diagBtn.setText("上传日志");
             }
             ui.postDelayed(this, 600);
         }
