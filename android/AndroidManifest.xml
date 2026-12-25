@@ -43,6 +43,15 @@
             android:exported="false"
             android:foregroundServiceType="microphone" />
 
+        <!-- 锁屏亮屏中继：无界面，点亮屏幕+解除锁屏后立即退出 -->
+        <activity
+            android:name=".RelayActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:launchMode="singleInstance"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <receiver
             android:name=".BootReceiver"
             android:exported="true"
