@@ -36,6 +36,9 @@ LLM_BASE = os.environ.get("LLM_BASE", "http://127.0.0.1:3065/v1").rstrip("/")
 LLM_KEY = os.environ.get("LLM_KEY", "")
 # 走网关上的模型映射 voiceremote-llm（独立通道，真实模型名不对服务层暴露）
 LLM_MODEL = os.environ.get("LLM_MODEL", "voiceremote-llm")
+# 备用通道：主通道配额用尽（429）时自动切换，配额按上游账号算，换一家就能用
+LLM_FALLBACK = [m.strip() for m in
+                os.environ.get("LLM_FALLBACK", "deepseek-v4.1-flash").split(",") if m.strip()]
 ASR_THREADS = int(os.environ.get("ASR_THREADS", "2"))
 PORT = int(os.environ.get("PORT", "3070"))
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
@@ -247,6 +250,88 @@ _ACTIONS = {"play", "pause", "next", "prev", "volume_up", "volume_down", "mute",
 AMBIGUOUS = {"play"}
 
 
+# 大模型路由状态：按模型记失败次数与冷却时间。
+# 主通道配额用尽（429）或持续超时后，进入指数退避冷却（30s→60s→…→600s），
+# 期间直接走备用通道，不让每句话都先白等主通道 6 秒。
+_llm_route = {"last_good": "", "fails": {}, "cool_until": {}, "lock": threading.Lock()}
+
+
+def _llm_order():
+    """挑模型顺序：按配置顺序（主通道在前），冷却中的排到最后。"""
+    models = [LLM_MODEL] + [m for m in LLM_FALLBACK if m != LLM_MODEL]
+    now = time.time()
+    with _llm_route["lock"]:
+        healthy = [m for m in models if _llm_route["cool_until"].get(m, 0) <= now]
+        cooling = [m for m in models if _llm_route["cool_until"].get(m, 0) > now]
+        # 全都在冷却：也还是按「冷却最早结束」的试一个，别直接放弃
+        cooling.sort(key=lambda m: _llm_route["cool_until"].get(m, 0))
+        return healthy + cooling
+
+
+def _llm_mark_fail(model, err):
+    now = time.time()
+    with _llm_route["lock"]:
+        n = _llm_route["fails"].get(model, 0) + 1
+        _llm_route["fails"][model] = n
+        # 429 是配额用尽，冷却长一点；其它错（超时/连接）先短冷却，避免每句都白等
+        base = 120 if getattr(err, "code", None) == 429 else 20
+        cool = min(600, base * (2 ** (n - 1)))
+        _llm_route["cool_until"][model] = now + cool
+        if _llm_route.get("last_good") == model:
+            _llm_route["last_good"] = ""
+
+
+def _llm_mark_ok(model):
+    with _llm_route["lock"]:
+        _llm_route["last_good"] = model
+        _llm_route["fails"][model] = 0
+        _llm_route["cool_until"][model] = 0.0
+
+
+def _llm_chat(payload, timeout=6):
+    """统一的大模型调用：健康通道优先，失败自动切备用，按模型退避冷却 + 故障计数。
+
+    之前每个调用点各写一遍 urlopen + 各自的 except：配额用尽（429）时所有请求都打在
+    同一个死通道上，每次都白等失败，而且只有 llm_intent 会计数告警。
+    现在统一走这里：单次总耗时受 timeout 约束（切换后剩余预算不够就不再试），
+    成功清零计数；全部失败才计数并告警。
+    """
+    if not LLM_KEY:
+        return None
+    deadline = time.time() + timeout + 3.5     # 给备用通道留够一次完整请求的预算
+    last_err = None
+    for model in _llm_order():
+        left = deadline - time.time()
+        if left < 0.6:
+            break
+        # 刚失败过的通道（还在退避里）给更短的超时：它大概率还是不通，
+        # 别让老人每句话都先白等 6 秒。
+        with _llm_route["lock"]:
+            failed_before = _llm_route["fails"].get(model, 0) > 0
+        per = min(timeout, left)
+        if failed_before:
+            per = min(per, 2.5)
+        body = json.dumps(dict(payload, model=model)).encode()
+        req = urllib.request.Request(
+            LLM_BASE + "/chat/completions", data=body,
+            headers={"Content-Type": "application/json", "Authorization": "Bearer " + LLM_KEY})
+        try:
+            with urllib.request.urlopen(req, timeout=per) as r:
+                data = json.loads(r.read().decode("utf-8", "replace"))
+            if model != _llm_route.get("last_good") and model != LLM_MODEL:
+                print("[llm] fallback -> %s" % model, flush=True)
+            _llm_mark_ok(model)
+            _note_llm_ok()
+            return data
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            print("[llm] %s err %r" % (model, e), flush=True)
+            _llm_mark_fail(model, e)
+            continue
+    _note_llm_fail(last_err)
+    return None
+
+
 def llm_intent(text, ctx=None):
     if not LLM_KEY:
         return None
@@ -257,15 +342,13 @@ def llm_intent(text, ctx=None):
     # 注意：deepseek-v4.1-flash 是推理模型，会先输出 reasoning_content。
     # 之前 max_tokens=80 全被推理吃光，content 永远是空串 —— 大模型连上了却从不产出结果，
     # 这就是"感觉没用上大模型"的真正原因。给足 800 并优先读 content、空了再从 reasoning 里捞。
-    body = json.dumps({"model": LLM_MODEL, "temperature": 0, "max_tokens": 800,
-                       "messages": [{"role": "system", "content": LLM_SYS},
-                                    {"role": "user", "content": user}]}).encode()
-    req = urllib.request.Request(
-        LLM_BASE + "/chat/completions", data=body,
-        headers={"Content-Type": "application/json", "Authorization": "Bearer " + LLM_KEY})
+    payload = {"temperature": 0, "max_tokens": 800,
+               "messages": [{"role": "system", "content": LLM_SYS},
+                            {"role": "user", "content": user}]}
     try:
-        with urllib.request.urlopen(req, timeout=6) as r:
-            data = json.loads(r.read().decode("utf-8", "replace"))
+        data = _llm_chat(payload, 6)
+        if not data:
+            return None
         msg = data["choices"][0]["message"]
         c = (msg.get("content") or "").strip()
         if not c:
@@ -278,11 +361,9 @@ def llm_intent(text, ctx=None):
         j = json.loads(m.group(0))
         if j.get("action") not in _ACTIONS:
             return None
-        _note_llm_ok()
         return {"action": j["action"], "target": (j.get("target") or "").strip(), "conf": 0.75}
     except Exception as e:  # noqa: BLE001
         print("[llm] err %r" % (e,), flush=True)
-        _note_llm_fail(e)
         return None
 
 
@@ -394,15 +475,12 @@ def llm_choose(text, titles):
     opts = "；".join("%d.%s" % (i + 1, t) for i, t in enumerate(titles))
     sys_p = ("用户在回答电视遥控的追问。候选节目：" + opts +
              "。只输出JSON：{\"pick\":序号}，序号从1开始；完全对不上就输出{\"pick\":0}。不要解释。")
-    body = json.dumps({"model": LLM_MODEL, "temperature": 0, "max_tokens": 400,
-                       "messages": [{"role": "system", "content": sys_p},
-                                    {"role": "user", "content": text}]}).encode()
-    req = urllib.request.Request(
-        LLM_BASE + "/chat/completions", data=body,
-        headers={"Content-Type": "application/json", "Authorization": "Bearer " + LLM_KEY})
     try:
-        with urllib.request.urlopen(req, timeout=8) as r:
-            data = json.loads(r.read().decode("utf-8", "replace"))
+        data = _llm_chat({"temperature": 0, "max_tokens": 400,
+                          "messages": [{"role": "system", "content": sys_p},
+                                       {"role": "user", "content": text}]}, 8)
+        if not data:
+            return -1
         msg2 = data["choices"][0]["message"]
         c = (msg2.get("content") or "").strip()
         if not c:
@@ -435,16 +513,13 @@ def llm_guide(text, ctx=None):
              "绝对不要提到任何具体节目名或频道名 —— 你并不知道他想看什么，猜错会更糟。"
              + ("现在电视在放：%s。" % now if now else "现在电视没在放。")
              + "只输出这一句话，不要解释。")
-    body = json.dumps({"model": LLM_MODEL, "temperature": 0.4, "max_tokens": 400,
-                       "messages": [{"role": "system", "content": sys_p},
-                                    {"role": "user", "content": text}]}).encode()
-    req = urllib.request.Request(
-        LLM_BASE + "/chat/completions", data=body,
-        headers={"Content-Type": "application/json", "Authorization": "Bearer " + LLM_KEY})
     try:
         # 实测同一句话模型要 1.5~3.0s，2s 会把大部分追问打回模板腔
-        with urllib.request.urlopen(req, timeout=3.6) as r:
-            data = json.loads(r.read().decode("utf-8", "replace"))
+        data = _llm_chat({"temperature": 0.4, "max_tokens": 400,
+                          "messages": [{"role": "system", "content": sys_p},
+                                       {"role": "user", "content": text}]}, 3.6)
+        if not data:
+            return ""
         s = (data["choices"][0]["message"]["content"] or "").strip()
         s = s.replace("\n", "").strip("\"「」'")
         if not s or len(s) > 24:
@@ -478,15 +553,12 @@ def warm_guides():
                  "用于没听清老人说话时请他再说一遍。要求：像家里人说话，不要书面语，"
                  "不要出现「抱歉」「无法理解」，不要提任何节目名或频道名。"
                  "每行一句，不要编号，不要解释。")
-        body = json.dumps({"model": LLM_MODEL, "temperature": 0.8, "max_tokens": 800,
-                           "messages": [{"role": "system", "content": sys_p},
-                                        {"role": "user", "content": "生成8句"}]}).encode()
-        req = urllib.request.Request(
-            LLM_BASE + "/chat/completions", data=body,
-            headers={"Content-Type": "application/json", "Authorization": "Bearer " + LLM_KEY})
         try:
-            with urllib.request.urlopen(req, timeout=12) as r:
-                data = json.loads(r.read().decode("utf-8", "replace"))
+            data = _llm_chat({"temperature": 0.8, "max_tokens": 800,
+                              "messages": [{"role": "system", "content": sys_p},
+                                           {"role": "user", "content": "生成8句"}]}, 12)
+            if not data:
+                raise RuntimeError("no data")
             m0 = data["choices"][0]["message"]
             txt = (m0.get("content") or "") or (m0.get("reasoning_content") or "")
             for line in txt.splitlines():
@@ -1791,6 +1863,10 @@ def _listen_ms(r):
 
     以前这个时长写死在 APK 里（CLARIFY_MS 等），改一次对话体验就得重新打包安装。
     现在由服务端下发，改 rules.json 就能调。
+
+    返回 0 = 本轮到此结束，必须重新喊唤醒词才进下一轮。
+    执行类动作（换台、点播、下一集…）必须返回 0：影视一开声，
+    再开着免唤醒窗口就会把电视对白当成下一句指令（「乱回复」的根因）。
     """
     a = r.get("action")
     cfg = rules.load()
@@ -1799,7 +1875,10 @@ def _listen_ms(r):
         return int(cfg.get("clarify_listen_ms") or 30000)
     if a == "wake_only":
         return int(cfg.get("wake_listen_ms") or 6500)
-    return int(cfg.get("cmd_listen_ms") or 6500)
+    if a in ("dismiss", "none"):
+        return 0
+    # 其余都是「执行类」：做完就收窗，等下次唤醒
+    return 0
 
 
 def steps(r):
