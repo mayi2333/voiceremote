@@ -82,8 +82,13 @@ DEFAULTS = {
     # tuán 的常见误识：tán(谭谈坛檀潭)、tuān(湍)、tún(屯豚)、duān(端)
     "wake_variants": ["小团", "小团团", "小谭谭", "小谭", "小谈谈", "小谈",
                       "小坛", "小檀", "小潭", "小端端", "小端", "小屯", "小豚"],
-    # 唤醒应答（像小度的"哎"）；留空则不出声
-    "wake_ack": "哎",
+    # 唤醒应答：像小度那样应一声，但用"我在"更自然；留空则不出声
+    "wake_ack": "我在",
+    # 唤醒后多久没听到指令就自动取消（毫秒）
+    "wake_timeout_ms": 6500,
+    # 播报音色：小度用的是自家合成，这里用最接近的「晓晓」（微软 edge-tts）
+    "tts_voice": "zh-CN-XiaoxiaoNeural",
+    "tts_rate": "+8%",
     # 唤醒后这段时间内不用再喊（毫秒）
     "wake_window_ms": 9000,
 
@@ -91,15 +96,19 @@ DEFAULTS = {
     "replies": {
         "play": "好的", "pause": "暂停了", "next": "下一集", "prev": "上一集",
         "volume_up": "大声了", "volume_down": "小声了", "mute": "静音了",
-        "open_live": "打开直播", "next_channel": "换台", "back": "返回",
+        "open_live": "打开直播", "next_channel": "换台", "prev_channel": "上一个台",
+        "back": "返回",
         "home": "回主页", "none": "没听清", "cast": "好的，正在播放",
         "notfound": "没找到这个节目",
+        "nothing_playing": "现在没在放，你想看什么",
+        "cancel": "",
+        "clarify_lost": "没听清，你再说一遍",
         "resume_live": "继续",
         "resume_last": "继续上次看的",
         "resume_empty": "还没有看过的节目",
 
         # 唤醒与收起
-        "wake_ack": "哎",
+        "wake_ack": "我在",
         "wake_only": "我在",
         "dismiss": "好",
         "no_wake": "",
