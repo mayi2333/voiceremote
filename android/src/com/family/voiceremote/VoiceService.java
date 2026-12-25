@@ -193,6 +193,8 @@ public class VoiceService extends Service {
     }
 
     private static final int LOG_KEEP_CHARS = 12000;   // 内存里多留一些，上传诊断时用
+    private static final long HB_INTERVAL_MS = 60000;   // 每 60 秒向服务端报一次心跳
+    private static final long WD_INTERVAL_MS = 15 * 60000; // 看门狗：15 分钟查一次服务还在不在
 
     static void log(String s) {
         String t = new java.text.SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(new java.util.Date());
@@ -338,6 +340,49 @@ public class VoiceService extends Service {
         startForeground(NOTI_ID, b.build());
     }
 
+    /** 心跳：每 60 秒告诉服务端「我还活着」。服务端据此判断是否要告警。 */
+    private void startHeartbeat() {
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (!stop) {
+                    try {
+                        String host = sp.getString("server", "192.168.1.204:3070").trim();
+                        JSONObject b = new JSONObject();
+                        b.put("status", STATUS);
+                        b.put("kws_ok", KWS_OK);
+                        b.put("name", Build.MANUFACTURER + " " + Build.MODEL);
+                        b.put("android", Build.VERSION.RELEASE);
+                        post(host, "/hb", b.toString().getBytes("UTF-8"), "application/json");
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        Thread.sleep(HB_INTERVAL_MS);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                }
+            }
+        }, "voice-hb");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** 被「一键清理」/从最近任务划掉时，立刻把服务拉回来（有前台服务权限时允许）。 */
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        log("任务被移除，尝试重启服务");
+        try {
+            Intent i = new Intent(getApplicationContext(), VoiceService.class);
+            i.setAction("restart");
+            if (Build.VERSION.SDK_INT >= 26) getApplicationContext().startForegroundService(i);
+            else getApplicationContext().startService(i);
+        } catch (Throwable t) {
+            log("重启失败: " + t);
+        }
+        super.onTaskRemoved(rootIntent);
+    }
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (RUNNING) return START_STICKY;
@@ -359,6 +404,10 @@ public class VoiceService extends Service {
             }
         }, "voice-loop");
         worker.start();
+        startHeartbeat();
+        // 服务起来就把看门狗排上（幂等），这样即使不是从按钮启动的，
+        // 被杀后 15 分钟内也会被拉回来
+        WatchdogReceiver.schedule(this);
         return START_STICKY;
     }
 
