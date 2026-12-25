@@ -58,6 +58,21 @@
             android:name=".WatchdogReceiver"
             android:exported="false" />
 
+        <!-- 无障碍守护：进程被杀后系统会自动重绑这个服务，借此把语音服务拉回来。
+             配置走 res/xml（aapt2 compile + link 已支持），有些 ROM 只认 XML 里声明的服务。 -->
+        <service
+            android:name=".GuardService"
+            android:exported="true"
+            android:label="语音遥控守护"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
         <receiver
             android:name=".BootReceiver"
             android:exported="true"
@@ -67,7 +82,27 @@
                 <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
                 <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
+                <!-- 装完/更新完 APK 自动拉起服务：以前装完新包必须手动点「开启语音控制」，
+                     老人不点就一直哑着（诊断包显示「未启动、日志为空」就是这个状态） -->
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+
+        <!-- 第三条复活路径：系统托管的周期任务（清理一般清不掉它） -->
+        <service
+            android:name=".KeepJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <!-- 第四条复活路径：通知监听（系统绑定，清理后系统会重绑） -->
+        <service
+            android:name=".KeepAliveService"
+            android:exported="true"
+            android:label="语音遥控通知守护"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
     </application>
 </manifest>
