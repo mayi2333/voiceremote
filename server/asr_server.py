@@ -20,7 +20,7 @@ import time
 import urllib.parse
 import urllib.request
 import wave
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -209,6 +209,7 @@ def parse_episode(text):
 LLM_SYS = (
     "你是电视语音遥控的意图解析器。用户是老人，说方言，语音识别可能有错别字、方言词、口头语。"
     "你会同时看到「电视当前状态」和「用户原话」，必须结合状态判断真实意图。"
+    "听不出明确意图时（例如「那个东西」「整一下子」「嗯嗯啊啊」这类含糊话），必须返回 none，绝对不要猜。"
     "只输出一个JSON对象，不要解释，不要代码块。"
     "action 只能是: play,pause,next,prev,volume_up,volume_down,mute,open_live,next_channel,"
     "live_channel,search_vod,resume_last,dismiss,back,home,none。"
@@ -241,7 +242,7 @@ def llm_intent(text, ctx=None):
         LLM_BASE + "/chat/completions", data=body,
         headers={"Content-Type": "application/json", "Authorization": "Bearer " + LLM_KEY})
     try:
-        with urllib.request.urlopen(req, timeout=8) as r:
+        with urllib.request.urlopen(req, timeout=3) as r:
             data = json.loads(r.read().decode("utf-8", "replace"))
         c = data["choices"][0]["message"]["content"].strip()
         c = c.replace("```json", "").replace("```", "").strip()
@@ -350,6 +351,102 @@ def llm_choose(text, titles):
         return -1
 
 
+def llm_guide(text, ctx=None):
+    """没听懂时，让模型自己组织一句追问。
+
+    固定模板（"你是想换台，还是想看哪个节目"）听着像机器，
+    让模型结合「电视在放什么」说一句人话，老人更容易接话。
+    失败时返回空串，调用方退回固定文案。
+    """
+    if not LLM_KEY:
+        return ""
+    now = ((ctx or {}).get("now_playing") or {}).get("title") or ""
+    last = ((ctx or {}).get("last_watch") or {}).get("title") or ""
+    sys_p = ("你在帮老人的电视做语音遥控。老人刚才说的话你没听懂。"
+             "请用不超过16个字的口语追问一句，帮他往下说。"
+             "不要用书面语，不要列选项编号，不要出现「抱歉」「无法理解」。"
+             "绝对不要提到任何具体节目名或频道名 —— 你并不知道他想看什么，猜错会更糟。"
+             + ("现在电视在放：%s。" % now if now else "现在电视没在放。")
+             + "只输出这一句话，不要解释。")
+    body = json.dumps({"model": LLM_MODEL, "temperature": 0.4, "max_tokens": 40,
+                       "messages": [{"role": "system", "content": sys_p},
+                                    {"role": "user", "content": text}]}).encode()
+    req = urllib.request.Request(
+        LLM_BASE + "/chat/completions", data=body,
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + LLM_KEY})
+    try:
+        # 实测同一句话模型要 1.5~3.0s，2s 会把大部分追问打回模板腔
+        with urllib.request.urlopen(req, timeout=3.6) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+        s = (data["choices"][0]["message"]["content"] or "").strip()
+        s = s.replace("\n", "").strip("\"「」'")
+        if not s or len(s) > 24:
+            return ""
+        return s
+    except Exception as e:  # noqa: BLE001
+        print("[llm] guide err %r" % (e,), flush=True)
+        return ""
+
+
+# ---------------------------------------------------------------- 追问语池
+# 现场调模型追问要 3 秒以上，老人等不起；改成开机预生成一批，命中时直接取。
+_guide_pool = []
+_guide_lock = threading.Lock()
+_GUIDE_FALLBACK = [
+    "您想看啥呀？慢慢说",
+    "您是要看电视吧？想看哪个",
+    "您再说一遍，我没听明白",
+    "您想看什么节目呀？",
+    "您是想调声音还是找节目？",
+    "您慢慢说，我听着呢",
+]
+
+
+def warm_guides():
+    """开机让模型生成一批口语追问，现场零延迟取用。失败就用内置的几句。"""
+    global _guide_pool
+    items = []
+    if LLM_KEY:
+        sys_p = ("你在帮老人做电视语音遥控。请写8句不同的口语追问，每句不超过14个字，"
+                 "用于没听清老人说话时请他再说一遍。要求：像家里人说话，不要书面语，"
+                 "不要出现「抱歉」「无法理解」，不要提任何节目名或频道名。"
+                 "每行一句，不要编号，不要解释。")
+        body = json.dumps({"model": LLM_MODEL, "temperature": 0.8, "max_tokens": 200,
+                           "messages": [{"role": "system", "content": sys_p},
+                                        {"role": "user", "content": "生成8句"}]}).encode()
+        req = urllib.request.Request(
+            LLM_BASE + "/chat/completions", data=body,
+            headers={"Content-Type": "application/json", "Authorization": "Bearer " + LLM_KEY})
+        try:
+            with urllib.request.urlopen(req, timeout=8) as r:
+                data = json.loads(r.read().decode("utf-8", "replace"))
+            txt = (data["choices"][0]["message"]["content"] or "")
+            for line in txt.splitlines():
+                line = line.strip().strip('-·*0123456789.、 )）"\'「」')
+                if 4 <= len(line) <= 20 and not re.search(r"节目名|频道名|抱歉|无法理解", line):
+                    items.append(line)
+        except Exception as e:  # noqa: BLE001
+            print("[guide] warm err %r" % (e,), flush=True)
+    if len(items) < 4:
+        items = list(_GUIDE_FALLBACK)
+    with _guide_lock:
+        _guide_pool = items
+    print("[guide] pool ready %d: %s" % (len(items), " | ".join(items[:3])), flush=True)
+
+
+_guide_idx = 0
+
+
+def next_guide():
+    """取一句预生成的追问；轮换使用，避免每次都同一句。"""
+    global _guide_idx
+    with _guide_lock:
+        pool = _guide_pool or _GUIDE_FALLBACK
+        s = pool[_guide_idx % len(pool)]
+        _guide_idx += 1
+    return s
+
+
 def _play_result(got):
     return {"action": "search_vod", "resolved": True, "url": got["url"], "title": got["title"],
             "word": got["title"], "site": got["api"], "vod_id": got.get("vod_id", ""),
@@ -405,6 +502,13 @@ def intent(text, ctx=None, client=None, skip_wake=False):
         stripped, peeled = rules.strip_all_prefix(raw)
         if peeled > 0:
             raw = stripped
+        # 端上播的「我在」可能被麦克风收进这一段，不剥掉会被当成片名
+        had_ack = bool(raw)
+        raw = rules.strip_ack(raw)
+        if had_ack and not raw:
+            # 整段只有唤醒词和自己应答的回声：老人还没开口，保持安静等下一句
+            return {"action": "none", "target": "", "reply": "",
+                    "via": "ack-only", "conf": 0.0, "woke": True}
         # 整句还是唤醒词的走形（"小小小藤小团"）：只应答，别去搜片名
         if not raw or _wake_residue(raw):
             return {"action": "wake_only", "target": "",
@@ -476,6 +580,11 @@ def intent(text, ctx=None, client=None, skip_wake=False):
         if c > best_conf:
             best, best_conf = action, c
 
+    # 「看下新闻」「看个新闻」→ 新闻联播（CCTV-1），别当片名去搜
+    if re.search(r"新闻", raw) and len(raw) <= 8:
+        return {"action": "live_channel", "target": "CCTV-1", "reply": "换到CCTV-1",
+                "via": "rule", "conf": 0.9}
+
     # “看/放/播 + 片名”要先于模糊指令匹配：
     # “看亮剑”对“看电视”有 0.70，会被误判成开直播；“看父母爱情”对“回去”也有 0.56。
     # 只有指令本身几乎完全命中（“继续播放”“换台”=1.00）时才让指令优先。
@@ -485,10 +594,36 @@ def intent(text, ctx=None, client=None, skip_wake=False):
         return {"action": "search_vod", "target": tgt, "ep": parse_episode(raw),
                 "reply": "找" + tgt, "via": "rule", "conf": 0.7}
 
+    # 「整一下子」「嗯一下」这类方言口头语会被模糊匹配成「小声点」，
+    # 音量指令必须真提到声/音/大/小/静，否则直接作废。
+    if best in ("volume_up", "volume_down", "mute") and not re.search(r"声|音|大|小|静", raw):
+        best, best_conf = None, 0.0
+    # 「嗯一下」对「暂停」也有 0.6+：暂停/继续必须真提到停/放/播/继续，否则作废
+    if best in ("pause", "play") and not re.search(r"停|暂|放|播|继续|接着|开始|看吧|续|别", raw):
+        best, best_conf = None, 0.0
+
+    # 整句都是口头语：先追问，绝不能当片名去搜（"整一下子"）
+    if _vague(raw):
+        np0 = (ctx or {}).get("now_playing") or {}
+        if not (np0.get("title") and not np0.get("paused")):
+            return {"action": "clarify", "target": "", "reply": next_guide(),
+                    "via": "guide", "conf": 0.0}
+
+    # 裸片名（没有「看/放/播」）优先于弱指令匹配：
+    # 「西游记」对「下一集」0.71、「亮剑」对「暂停」0.67 都是假命中；
+    # 真指令在短语表里是 1.00，不会被挤掉（best_conf>=0.85 的走下面）。
+    if tgt and len(tgt) >= 2 and not wants and best_conf < 0.85 \
+            and not looks_live(tgt) \
+            and not re.search(r"声音|大点|小点|停|继续|换|台|主页|桌面|退出|没事|算了", raw):
+        return {"action": "search_vod", "target": tgt, "ep": parse_episode(raw),
+                "reply": "找" + tgt, "via": "title", "conf": 0.65}
+
     if best and best_conf >= 0.66:
         # 没在播任何东西时说「下一集/上一集」：别往空播放器发指令，
         # 否则影视会被拉起来停在一片黑，老人以为坏了。直接告诉他现在没在放。
-        if best in ("next", "prev") and ctx is not None:
+        # state_known=False 表示 App 没能连上影视（端口没探到），此时不知道在放什么，
+        # 不能当成「没在播」，否则刚启动时说「下一集」会被误回「现在没在放」。
+        if best in ("next", "prev") and ctx is not None and ctx.get("state_known"):
             np_ = ctx.get("now_playing") or {}
             if not np_.get("title"):
                 return {"action": "none", "target": "",
@@ -511,8 +646,9 @@ def intent(text, ctx=None, client=None, skip_wake=False):
     # 只报了个片名（没有“看/放/播”），也不像任何指令：直接当搜索词。
     # 这类短句容易模糊命中“返回/暂停”（如“父母爱情”对“回去”有 0.57），
     # 也会被模型误当成“继续上次看的”，所以要在模型之前拦下来。
+    # 方言口头语（整/弄/搞/嗯/哦/啊/吧/玩意）不能进片名兜底，否则会被当成片名去搜
     if 2 <= len(raw) <= 8 and best_conf < 0.85 \
-            and not re.search(r"那个|这个|东西|什么|咋|怎么|啥|声音|大点|小点|停|继续|换|台|主页|桌面|退出|没事|算了", raw):
+            and not re.search(r"那个|这个|东西|玩意|什么|咋|怎么|啥|声音|大点|小点|停|继续|换|台|主页|桌面|退出|没事|算了|整|弄|搞|嗯|哦|啊|呀|吧", raw):
         return {"action": "search_vod", "target": raw, "ep": parse_episode(raw),
                 "reply": "找" + raw, "via": "title", "conf": 0.6}
 
@@ -521,7 +657,9 @@ def intent(text, ctx=None, client=None, skip_wake=False):
         return {"action": r["action"], "target": r["target"], "ep": parse_episode(raw),
                 "reply": rules.reply(r["action"]), "via": "llm", "conf": r["conf"]}
 
-    if best and best_conf >= 0.5:
+    # 阈值从 0.5 提到 0.62：0.5 会把「嗯嗯啊啊那个」这类含糊话硬按成某个指令，
+    # 老人听到的结果就是「乱回复」。宁可落到下面去反问一句。
+    if best and best_conf >= 0.62:
         return {"action": best, "target": "", "reply": rules.reply(best),
                 "via": "rule-low", "conf": round(best_conf, 2)}
     if len(raw) >= 3:
@@ -530,7 +668,8 @@ def intent(text, ctx=None, client=None, skip_wake=False):
         np_ = (ctx or {}).get("now_playing") or {}
         playing = bool(np_.get("title")) and not np_.get("paused")
         if not playing:
-            return {"action": "clarify", "target": "", "reply": rules.reply("guide"),
+            # 从开机预生成的语池里取一句（零延迟），不再现场调模型。
+            return {"action": "clarify", "target": "", "reply": next_guide(),
                     "via": "guide", "conf": round(best_conf, 2)}
     return {"action": "none", "target": "", "reply": "", "via": "none", "conf": round(best_conf, 2)}
 
@@ -665,7 +804,7 @@ VOD_APIS = [
 ]
 
 
-def _api_search(name, base, kw, timeout=5):
+def _api_search(name, base, kw, timeout=2.2):
     try:
         sep = "&" if "?" in base else "?"
         url = base + sep + "ac=videolist&wd=" + urllib.parse.quote(kw)
@@ -706,28 +845,36 @@ def search_vod_candidates(kw, limit=4):
     kw = (kw or "").strip()
     if not kw:
         return []
-    with ThreadPoolExecutor(max_workers=len(VOD_APIS)) as ex:
-        futs = [ex.submit(_api_search, n, b, kw) for n, b in VOD_APIS]
-        results = []
-        for f in futs:
-            try:
-                results.extend(f.result(timeout=6))
-            except Exception:  # noqa: BLE001
-                pass
-    if not results:
-        return []
     kwpy = fuzzy_py(kw)
     scored = []
-    for it in results:
-        t = clean_text(it["title"])
-        if not t:
-            continue
-        c = sim(kw, t)
-        if c < 0.9:
-            c = max(c, sim(kwpy, fuzzy_py(t)))
-        if kw in t:
-            c = max(c, 0.86)
-        scored.append((c, it))
+    ex = ThreadPoolExecutor(max_workers=len(VOD_APIS))
+    futs = [ex.submit(_api_search, n, b, kw) for n, b in VOD_APIS]
+    try:
+        # 谁先回谁先算：拿到 0.93 以上的匹配就不再等最慢的那家，
+        # 否则一个采集站卡住会把整句话拖到 6 秒。
+        for fut in as_completed(futs, timeout=3.0):
+            try:
+                items = fut.result()
+            except Exception:  # noqa: BLE001
+                continue
+            for it in items:
+                t = clean_text(it["title"])
+                if not t:
+                    continue
+                c = sim(kw, t)
+                if c < 0.9:
+                    c = max(c, sim(kwpy, fuzzy_py(t)))
+                if kw in t:
+                    c = max(c, 0.86)
+                scored.append((c, it))
+            if scored and max(x[0] for x in scored) >= 0.93:
+                break
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        ex.shutdown(wait=False)
+    if not scored:
+        return []
     scored.sort(key=lambda x: -x[0])
     seen, out = set(), []
     for c, it in scored:
@@ -797,8 +944,9 @@ REC_GENRE = {
 }
 _rec_done = collections.deque(maxlen=10)
 
-_REC_RE = re.compile(r"推荐|随便|有什么好看|有没有好看|啥好看|好看的|看点什么|看点啥|"
-                     r"放个电影|看个电影|放部电影|看部电影|放个剧|看个剧|放点啥")
+_REC_RE = re.compile(r"推荐|随便|有什么好看|有没有好看|有么事好看|啥好看|好看的|看点什么|看点啥|"
+                     r"放个电影|看个电影|放部电影|看部电影|放个剧|看个剧|放点啥|"
+                     r"放个.+的|看个.+的|来个.+的")
 
 
 def parse_recommend(text):
@@ -808,14 +956,21 @@ def parse_recommend(text):
         return None
     movie = bool(re.search(r"电影|片子|影片", t))
     genre = ""
-    for g in REC_GENRE:
-        if g in t:
-            genre = g
+    alias = {"打仗": "战争", "战争片": "战争", "打鬼子": "战争",
+             "家长里短": "家庭", "老辈子": "年代", "古时候": "古装", "搞笑": "喜剧"}
+    for k, v in alias.items():
+        if k in t:
+            genre = v
             break
+    if not genre:
+        for g in REC_GENRE:
+            if g in t:
+                genre = g
+                break
     return {"movie": movie, "genre": genre}
 
 
-def recommend_pick(movie=False, genre="", ep=0, tries=4):
+def recommend_pick(movie=False, genre="", ep=0, tries=2):
     """从片池里挑一部能搜到的；最多试 4 部，全搜不到返回 None。"""
     pool = list(REC_GENRE.get(genre) or (REC_MOVIE if movie else REC_TV))
     if not pool:
@@ -870,7 +1025,7 @@ def resolve(r, client=None):
             r.update({"action": "live_channel", "url": ch["url"], "title": ch["name"],
                       "reply": "换到" + ch["name"]})
         else:
-            r.update({"action": "none", "reply": ""})
+            r.update({"action": "none", "reply": "现在没有可换的台"})
         return r
     if a == "resume_last":
         lw = last_watch()
@@ -891,6 +1046,11 @@ def resolve(r, client=None):
             r.update({"action": "search_vod", "resolved": True, "via": "recommend",
                       "reply": "给你放" + got["title"]})
             return r
+        r.update({"action": "none", "reply": rules.reply("recommend_none")})
+        return r
+    # 老人已经在本机看到播放画面、说「下一集」时，target 是空的，
+    # 绝不能拿空 target 去满网搜（会白等 3 秒还可能搜到别的剧）。
+    if not (r.get("target") or "").strip():
         r.update({"action": "none", "reply": rules.reply("notfound")})
         return r
     # search_vod：先看是不是几部片子都像，像就先问一句再放
@@ -909,19 +1069,11 @@ def resolve(r, client=None):
             save_last_watch(got)
             r.update(_play_result(got))
             return r
-    # 规则拿到的关键词没搜到：让大模型猜一个片名再试一次
-    if r.get("via") == "rule" and LLM_KEY:
-        guess = llm_intent("我想看" + (r.get("target") or ""))
-        t = (guess or {}).get("target") or ""
-        if t and t != r.get("target"):
-            got = search_vod(t, r.get("ep") or 0)
-            if got:
-                r.update({"action": "search_vod", "url": got["url"], "title": got["title"],
-                          "ep_label": got["ep_label"], "ep_index": got["ep_index"],
-                          "ep_total": got["ep_total"], "direct": got["direct"], "via": "llm+rule",
-                          "reply": "放" + got["title"] + got["ep_label"]})
-                return r
-    r.update({"action": "none", "reply": rules.reply("notfound")})
+    # 采集站都搜不到：直接告诉老人，别让模型再猜一次片名。
+    # 那条路径要多花 3 秒、常常猜错，是我们最慢也最容易「乱回复」的一环。
+    r.update({"action": "none",
+              "reply": ("没找到" + r["target"]) if r.get("target") else rules.reply("notfound"),
+              "via": "notfound"})
     return r
 
 
@@ -1050,6 +1202,21 @@ def warm_tts():
     print("[tts] warm done ok=%d fail=%d" % (done, fail), flush=True)
 
 
+_FILLER = "整弄搞嗯哦啊呀吧呢嘛哈呃诶么些个这点儿下一子玩意那这嘛啦嘞咯喽"
+
+
+def _vague(text):
+    """整句都是口头语虚词、没有任何实词（"整一下子""嗯嗯啊啊那个"）。
+
+    这类话不管交给谁判都判不出意图，应该立刻追问，不要浪费一次模型调用。
+    """
+    t = clean_text(text)
+    if not t or len(t) > 10:
+        return False
+    core = "".join(ch for ch in t if ch not in _FILLER)
+    return core == ""
+
+
 def _near_command(text, threshold=0.78):
     """文本很像某条指令但没有唤醒词时返回 no-wake-maybe，否则返回空。"""
     try:
@@ -1157,8 +1324,11 @@ def build_ctx(state_obj=None, header=None):
             now = json.loads(urllib.parse.unquote(header))
         except Exception:  # noqa: BLE001
             now = None
-    ctx = {"now_playing": None, "last_watch": None}
+    ctx = {"now_playing": None, "last_watch": None, "state_known": False}
     if isinstance(now, dict):
+        # App 只在自己能连上影视时才上报 /media；没上报就是「不知道」，
+        # 不能当成「没在播」——端口还没探到时说「下一集」会被误回「现在没在放」。
+        ctx["state_known"] = "state" in now
         title = (now.get("title") or "").strip()
         try:
             st = int(now.get("state") or 0)
@@ -1642,6 +1812,7 @@ if __name__ == "__main__":
     threading.Thread(target=load_channels, kwargs={"force": True}, daemon=True).start()
     # 播报语预热要等网络就绪，放后台线程，失败不影响主服务
     threading.Thread(target=warm_tts, daemon=True).start()
+    threading.Thread(target=warm_guides, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)
     srv.daemon_threads = True
     print("[boot] 0.0.0.0:%d model=%s" % (PORT, MODEL_DIR), flush=True)
