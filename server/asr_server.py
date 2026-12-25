@@ -7,11 +7,13 @@
       -> 解析成可直接播放的 m3u8（直播查频道表，点播查采集接口）
 闺蜜机拿到 url 后直接 /action?do=push&url= 播放，无需点搜索结果。
 """
+import collections
 import difflib
 import hashlib
 import io
 import json
 import os
+import random
 import re
 import threading
 import time
@@ -356,6 +358,39 @@ def _play_result(got):
             "direct": got["direct"], "reply": "放" + got["title"] + got["ep_label"]}
 
 
+_wake_py_cache = {"ts": 0, "list": []}
+
+
+def _wake_variant_py():
+    """唤醒词变体的拼音，缓存 60 秒（rules.json 可能热改）。"""
+    now = time.time()
+    if now - _wake_py_cache["ts"] > 60:
+        _wake_py_cache["list"] = [fuzzy_py(v) for v in rules.wake_variants()]
+        _wake_py_cache["list"] = [p for p in _wake_py_cache["list"] if p]
+        _wake_py_cache["ts"] = now
+    return _wake_py_cache["list"]
+
+
+def _wake_residue(t, thr=0.7):
+    """整句仍然是「唤醒词写成别的字」。
+
+    ASR 对生造叠词很不稳定：「小团小团」常被写成「小小小藤小团」「小小小陈小屯」。
+    KWS 已经确认老人喊了唤醒词，所以这类短句只应答，绝不能当片名去搜。
+    """
+    if not t or len(t) > 6:
+        return False
+    upy = fuzzy_py(t)
+    if not upy:
+        return False
+    # 明确的指令（"小点声""换台"）绝不能被误判成唤醒词走形
+    for _, phrase in rules.command_phrases():
+        if sim(upy, fuzzy_py(phrase)) >= 0.8:
+            return False
+    if parse_channel(t):
+        return False
+    return max((sim(upy, w) for w in _wake_variant_py()), default=0.0) >= thr
+
+
 def intent(text, ctx=None, client=None, skip_wake=False):
     if skip_wake:
         # 端上 KWS 已确认唤醒，音频里本来就听不到唤醒词，不能再要求前缀
@@ -366,10 +401,15 @@ def intent(text, ctx=None, client=None, skip_wake=False):
                     "reply": rules.wake_ack() or rules.reply("wake_only"),
                     "via": "wake", "conf": 1.0, "woke": True}
         woke, just = True, False
-        # KWS 命中时整段音频都在，ASR 结果里可能带“小团小团”，必须剥掉才能拿到片名
-        stripped = rules.strip_wake(raw, None)[0]
-        if stripped and stripped != raw:
+        # 连喊两遍（"小团小团小团"）要全剥掉，只剥一次会剩个"小团"被当成"暂停"
+        stripped, peeled = rules.strip_all_prefix(raw)
+        if peeled > 0:
             raw = stripped
+        # 整句还是唤醒词的走形（"小小小藤小团"）：只应答，别去搜片名
+        if not raw or _wake_residue(raw):
+            return {"action": "wake_only", "target": "",
+                    "reply": rules.wake_ack() or rules.reply("wake_only"),
+                    "via": "wake", "conf": 1.0, "woke": True}
     else:
         raw, woke, just = rules.strip_wake(clean_text(text), client)
     if not woke:
@@ -417,6 +457,13 @@ def intent(text, ctx=None, client=None, skip_wake=False):
             _pending.pop(client, None)
 
     raw = rules.channel_alias(raw)
+
+    # 「推荐个电视剧」「随便放个电影」：老人不会挑片，由服务端选一部能播的
+    rec = parse_recommend(raw)
+    if rec:
+        return {"action": "recommend", "target": "", "movie": rec["movie"],
+                "genre": rec["genre"], "ep": parse_episode(raw),
+                "reply": "找个好看的", "via": "rule", "conf": 0.9}
 
     ch = parse_channel(raw)
     if ch:
@@ -723,8 +770,68 @@ def search_vod(kw, ep=0):
     return got
 
 
+# ---------------------------------------------------------------- 推荐
+# 老人不会挑片：说「推荐个电视剧」「随便放个电影」时，从耳熟能详的片子里挑一部直接放。
+# 片池偏年代/家庭/战争，符合老人常看的类型；避开最近推过的，避免老放同一部。
+REC_TV = [
+    "父母爱情", "闯关东", "亮剑", "金婚", "老农民", "大江大河", "山海情", "人世间",
+    "平凡的世界", "白鹿原", "情满四合院", "正阳门下", "芝麻胡同", "大宅门", "乔家大院",
+    "甄嬛传", "康熙王朝", "雍正王朝", "三国演义", "水浒传", "西游记", "红楼梦",
+    "我的团长我的团", "士兵突击", "战长沙", "潜伏", "悬崖", "暗算", "黎明之前",
+    "我爱我家", "编辑部的故事", "武林外传", "家有儿女", "乡村爱情", "漫长的季节",
+]
+REC_MOVIE = [
+    "地道战", "地雷战", "南征北战", "上甘岭", "英雄儿女", "小兵张嘎",
+    "建国大业", "建党伟业", "我和我的祖国", "芳华", "活着", "霸王别姬",
+    "红高粱", "秋菊打官司", "一个都不能少", "我的父亲母亲", "唐山大地震",
+    "让子弹飞", "甲方乙方", "不见不散", "天下无贼", "疯狂的石头", "人在囧途",
+]
+REC_GENRE = {
+    "农村": ["父母爱情", "老农民", "乡村爱情", "山海情", "平凡的世界", "白鹿原"],
+    "家庭": ["父母爱情", "金婚", "人世间", "情满四合院", "家有儿女"],
+    "年代": ["闯关东", "大江大河", "正阳门下", "芝麻胡同", "乔家大院", "大宅门"],
+    "战争": ["亮剑", "我的团长我的团", "战长沙", "士兵突击", "地道战", "上甘岭"],
+    "谍战": ["潜伏", "悬崖", "暗算", "黎明之前"],
+    "古装": ["康熙王朝", "雍正王朝", "三国演义", "水浒传", "红楼梦", "甄嬛传"],
+    "喜剧": ["我爱我家", "编辑部的故事", "武林外传", "家有儿女", "人在囧途", "甲方乙方"],
+}
+_rec_done = collections.deque(maxlen=10)
+
+_REC_RE = re.compile(r"推荐|随便|有什么好看|有没有好看|啥好看|好看的|看点什么|看点啥|"
+                     r"放个电影|看个电影|放部电影|看部电影|放个剧|看个剧|放点啥")
+
+
+def parse_recommend(text):
+    """识别「推荐/随便放」类请求，返回 {movie, genre}；不是这类请求返回 None。"""
+    t = clean_text(text)
+    if not t or not _REC_RE.search(t):
+        return None
+    movie = bool(re.search(r"电影|片子|影片", t))
+    genre = ""
+    for g in REC_GENRE:
+        if g in t:
+            genre = g
+            break
+    return {"movie": movie, "genre": genre}
+
+
+def recommend_pick(movie=False, genre="", ep=0, tries=4):
+    """从片池里挑一部能搜到的；最多试 4 部，全搜不到返回 None。"""
+    pool = list(REC_GENRE.get(genre) or (REC_MOVIE if movie else REC_TV))
+    if not pool:
+        pool = list(REC_TV)
+    fresh = [x for x in pool if x not in _rec_done] or pool
+    random.shuffle(fresh)
+    for title in fresh[:tries]:
+        got = search_vod(title, ep)
+        if got:
+            _rec_done.append(got["title"])
+            return got
+    return None
+
+
 # ---------------------------------------------------------------- 执行解析
-EXEC_ACTIONS = {"live_channel", "open_live", "next_channel", "search_vod", "resume_last"}
+EXEC_ACTIONS = {"live_channel", "open_live", "next_channel", "search_vod", "resume_last", "recommend"}
 
 
 def resolve(r, client=None):
@@ -775,6 +882,16 @@ def resolve(r, client=None):
                       "reply": rules.reply("resume_last")})
         else:
             r.update({"action": "none", "reply": rules.reply("resume_empty")})
+        return r
+    if a == "recommend":
+        got = recommend_pick(bool(r.get("movie")), r.get("genre") or "", r.get("ep") or 0)
+        if got:
+            save_last_watch(got)
+            r.update(_play_result(got))
+            r.update({"action": "search_vod", "resolved": True, "via": "recommend",
+                      "reply": "给你放" + got["title"]})
+            return r
+        r.update({"action": "none", "reply": rules.reply("notfound")})
         return r
     # search_vod：先看是不是几部片子都像，像就先问一句再放
     cands = search_vod_candidates(r.get("target"), limit=3)
