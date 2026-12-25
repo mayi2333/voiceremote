@@ -8,6 +8,7 @@
 闺蜜机拿到 url 后直接 /action?do=push&url= 播放，无需点搜索结果。
 """
 import difflib
+import hashlib
 import io
 import json
 import os
@@ -438,6 +439,14 @@ def intent(text, ctx=None, client=None, skip_wake=False):
                 "reply": "找" + tgt, "via": "rule", "conf": 0.7}
 
     if best and best_conf >= 0.66:
+        # 没在播任何东西时说「下一集/上一集」：别往空播放器发指令，
+        # 否则影视会被拉起来停在一片黑，老人以为坏了。直接告诉他现在没在放。
+        if best in ("next", "prev") and ctx is not None:
+            np_ = ctx.get("now_playing") or {}
+            if not np_.get("title"):
+                return {"action": "none", "target": "",
+                        "reply": rules.reply("nothing_playing"),
+                        "via": "rule", "conf": round(best_conf, 2)}
         if best in AMBIGUOUS and ctx is not None:
             # 有歧义：交给模型看"电视当前状态"再判（play 还是 resume_last）
             m = llm_intent(raw, ctx)
@@ -1039,6 +1048,43 @@ TVBOX_JSON = {
 }
 
 
+# ---------------------------------------------------------------- 语音合成（小度音色）
+# 用小度最接近的「晓晓」音色把播报语合成 mp3，端上直接播放，
+# 比系统自带 TTS 更像小度。同一句话只合成一次，缓存在 DATA_DIR/tts。
+TTS_DIR = os.path.join(DATA_DIR, "tts")
+_tts_lock = threading.Lock()
+
+
+def tts_mp3(text):
+    os.makedirs(TTS_DIR, exist_ok=True)
+    voice = (rules.load().get("tts_voice") or "zh-CN-XiaoxiaoNeural").strip()
+    rate = (rules.load().get("tts_rate") or "+0%").strip()
+    key = "%s|%s|%s" % (voice, rate, text)
+    path = os.path.join(TTS_DIR, hashlib.md5(key.encode("utf-8")).hexdigest() + ".mp3")
+    if os.path.isfile(path) and os.path.getsize(path) > 512:
+        return path
+    with _tts_lock:
+        if os.path.isfile(path) and os.path.getsize(path) > 512:
+            return path
+        import asyncio
+
+        import edge_tts
+
+        async def _run():
+            await edge_tts.Communicate(text, voice, rate=rate).save(path + ".part")
+
+        asyncio.run(_run())
+        os.replace(path + ".part", path)
+    try:
+        files = sorted((os.path.join(TTS_DIR, f) for f in os.listdir(TTS_DIR)),
+                       key=os.path.getmtime)
+        for f in files[:-300]:
+            os.remove(f)
+    except Exception:  # noqa: BLE001
+        pass
+    return path
+
+
 # ---------------------------------------------------------------- 下载页
 # 安装包放在 DATA_DIR/apps/，浏览器打开 http://<服务端IP>:3070/ 就能点着下载。
 APK_DIR = os.path.join(DATA_DIR, "apps")
@@ -1046,10 +1092,10 @@ APK_MIME = "application/vnd.android.package-archive"
 
 APP_META = [
     ("voiceremote.apk", "语音遥控", "装好点开，按提示完成授权"),
-    ("fongmi.apk", "影视", "装好点开，填配置地址"),
+    ("fongmi-hometv.apk", "影视", "已换包名，不会和机器上原有的影视冲突"),
 ]
 APP_EXTRA = [
-    ("fongmi-tv.apk", "影视（电视版）", "习惯用遥控器时选这个"),
+    ("fongmi.apk", "影视（官方原版）", "装上面的包提示冲突时，才用这个替换掉原来的"),
 ]
 
 
@@ -1252,6 +1298,21 @@ class H(BaseHTTPRequestHandler):
                                "last_watch": (last_watch() or {}).get("title", ""),
                                "stats": _read_stats(),
                                "uptime": int(time.time() - START)})
+        if u.path == "/tts":
+            txt = (q.get("text", [""])[0] or "").strip()[:120]
+            if not txt:
+                return self._send({"err": "empty"}, 400)
+            try:
+                path = tts_mp3(txt)
+            except Exception as e:  # noqa: BLE001
+                print("[tts] err %r" % (e,), flush=True)
+                return self._send({"err": "tts"}, 500)
+            try:
+                body = open(path, "rb").read()
+            except Exception as e:  # noqa: BLE001
+                print("[tts] read %r" % (e,), flush=True)
+                return self._send({"err": "tts"}, 500)
+            return self._send(body, ctype="audio/mpeg")
         if u.path == "/phrases":
             # APK 缓存这份话术；网络断了就拿不到服务端时用它兜底播报
             keys = ("net_slow", "net_down", "server_err", "asr_empty",
