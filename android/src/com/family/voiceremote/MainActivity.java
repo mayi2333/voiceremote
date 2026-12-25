@@ -208,7 +208,7 @@ public class MainActivity extends Activity {
     private final Runnable tick = new Runnable() {
         @Override
         public void run() {
-            statusView.setText(VoiceService.STATUS);
+            statusView.setText(VoiceService.STATUS + authSummary());
             // 日志只在内容变化时才刷新，且保留当前滚动位置：
             // 之前每 600ms 无条件 setText，会把老人正在看的旧记录顶回去。
             String cur = VoiceService.logTail(4000);
@@ -296,6 +296,15 @@ public class MainActivity extends Activity {
             ensurePermissions();
             return;
         }
+        // 录音早就授权过时，authChain 还是 CHAIN_NONE，直接调 nextInChain()
+        // 会在第一行就「授权已完成」返回 —— 悬浮窗和电池白名单永远不会被处理。
+        // 这就是「一键授权点了一点反应都没有」的原因。
+        // 每次重新点「一键授权」都把计数清零：上次放弃了，这次还能再试。
+        permTries = 0;
+        overlayTries = 0;
+        batteryTries = 0;
+        sp.edit().putBoolean("autostart_shown", false).apply();
+        authChain = CHAIN_PERM;
         nextInChain();
     }
 
@@ -303,48 +312,151 @@ public class MainActivity extends Activity {
     private static final int CHAIN_PERM = 1;
     private static final int CHAIN_OVERLAY = 2;
     private static final int CHAIN_BATTERY = 3;
+    private static final int CHAIN_AUTOSTART = 4;
     private int authChain = CHAIN_NONE;
+    // 每一步最多尝试几次：老人拒绝某项权限时不能死循环弹同一个页面
+    private int permTries = 0, overlayTries = 0, batteryTries = 0;
 
-    /** 依次推进授权链：上一项完成后再跳下一项，避免同时弹多个页面。 */
+    /**
+     * 推进授权链：每次「从头重新校验」，而不是记到哪一步了。
+     *
+     * 原来的写法用 authChain 记进度，有个漏洞：从悬浮窗设置返回时它已经跳到
+     * CHAIN_BATTERY 了，于是「悬浮窗到底给没给」不再检查 —— 老人拒绝过悬浮窗，
+     * 也会被当成已完成。改成每次重新判断，谁没满足就补谁，这才是幂等的。
+     */
     private void nextInChain() {
         if (authChain == CHAIN_NONE) {
             statusView.setText("授权已完成");
             return;
         }
-        if (authChain == CHAIN_PERM) {
-            authChain = CHAIN_OVERLAY;
+        // 1) 录音（+ Android 13 通知）
+        if (!hasAudio()) {
+            if (permTries >= 2) {
+                statusView.setText("录音权限没给，语音控制用不了");
+                authChain = CHAIN_NONE;
+                return;
+            }
+            permTries++;
+            authChain = CHAIN_PERM;
+            ensurePermissions();
+            return;
         }
-        if (authChain == CHAIN_OVERLAY) {
-            if (Build.VERSION.SDK_INT >= 23
-                    && !android.provider.Settings.canDrawOverlays(this)) {
-                authChain = CHAIN_BATTERY;
+        // 2) 悬浮窗
+        if (Build.VERSION.SDK_INT >= 23
+                && !android.provider.Settings.canDrawOverlays(this)) {
+            if (overlayTries >= 2) {
+                statusView.setText("悬浮窗没开，对话气泡看不到（可稍后再点「对话气泡」）");
+            } else {
+                overlayTries++;
+                authChain = CHAIN_OVERLAY;
                 try {
                     startActivity(new Intent(
                             android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                             android.net.Uri.parse("package:" + getPackageName())));
                     statusView.setText("请允许「显示在其他应用上层」，然后返回");
+                    return;
                 } catch (Exception e) {
                     statusView.setText("无法打开悬浮窗设置: " + e);
                 }
-                return;
             }
-            authChain = CHAIN_BATTERY;
         }
-        if (authChain == CHAIN_BATTERY) {
-            authChain = CHAIN_NONE;
-            if (Build.VERSION.SDK_INT >= 23
-                    && !isIgnoringBattery()) {
-                try {
-                    startActivity(new Intent(
-                            android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                            android.net.Uri.parse("package:" + getPackageName())));
+        // 3) 电池优化白名单（息屏/后台被杀的主因）
+        if (Build.VERSION.SDK_INT >= 23 && !isIgnoringBattery()) {
+            if (batteryTries >= 2) {
+                statusView.setText("「电池优化」没加入白名单，息屏后可能被系统清理");
+            } else {
+                batteryTries++;
+                authChain = CHAIN_BATTERY;
+                if (openBatteryWhitelist()) {
                     statusView.setText("请允许「不受电池优化限制」，然后返回");
-                } catch (Exception e) {
-                    statusView.setText("无法打开电池优化设置: " + e);
+                    return;
                 }
-                return;
             }
-            statusView.setText("授权已完成，可以开启语音控制了");
+        }
+        // 4) 自启动 / 后台运行（国产 ROM 独有，没有 API 可查，只能打开页面让老人点）
+        if (!sp.getBoolean("autostart_shown", false)) {
+            sp.edit().putBoolean("autostart_shown", true).apply();
+            authChain = CHAIN_AUTOSTART;
+            openAutoStartSettings();
+            statusView.setText("请把「自启动 / 后台运行」也打开，然后返回");
+            return;
+        }
+        authChain = CHAIN_NONE;
+        statusView.setText("授权已完成，可以开启语音控制了");
+    }
+
+    /**
+     * 打开「不受电池优化限制」的设置页。
+     * 优先用系统直连弹窗（一键允许），失败退回电池优化列表页。
+     */
+    private boolean openBatteryWhitelist() {
+        try {
+            startActivity(new Intent(
+                    android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    android.net.Uri.parse("package:" + getPackageName())));
+            return true;
+        } catch (Exception e) {
+            try {
+                startActivity(new Intent(
+                        android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                return true;
+            } catch (Exception e2) {
+                statusView.setText("无法打开电池优化设置: " + e2);
+                return false;
+            }
+        }
+    }
+
+    /**
+     * 打开「自启动 / 后台运行」页面。
+     * 国产 ROM 各家的类名不一样，逐个试；都打不开就退到应用详情页，
+     * 让老人自己找「自启动」开关。
+     */
+    private void openAutoStartSettings() {
+        String[][] targets = {
+                {"com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"},
+                {"com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"},
+                {"com.oppo.safe", "com.oppo.safe.permission.startup.StartupAppListActivity"},
+                {"com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"},
+                {"com.huawei.systemmanager", "com.huawei.systemmanager.optimize.process.ProtectActivity"},
+                {"com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"},
+                {"com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager"},
+                {"com.meizu.safe", "com.meizu.safe.permission.SmartBGActivity"},
+                {"com.oneplus.security", "com.oneplus.security.chainlaunch.view.ChainLaunchAppListActivity"},
+        };
+        for (String[] t : targets) {
+            try {
+                Intent i = new Intent();
+                i.setComponent(new android.content.ComponentName(t[0], t[1]));
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+                return;
+            } catch (Throwable ignored) {
+                // 这家 ROM 没有这个页面，试下一个
+            }
+        }
+        // 都不行：退到应用详情页，让用户自己找
+        try {
+            Intent i = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    android.net.Uri.parse("package:" + getPackageName()));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 授权就绪情况摘要，贴在状态栏后面，一眼能看出还差哪一项。 */
+    private String authSummary() {
+        try {
+            StringBuilder sb = new StringBuilder();
+            sb.append(hasAudio() ? " 录音✓" : " 录音✗");
+            boolean ov = Build.VERSION.SDK_INT < 23
+                    || android.provider.Settings.canDrawOverlays(this);
+            sb.append(ov ? " 悬浮窗✓" : " 悬浮窗✗");
+            sb.append(isIgnoringBattery() ? " 电池✓" : " 电池✗");
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
         }
     }
 
