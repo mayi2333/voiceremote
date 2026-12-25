@@ -15,6 +15,8 @@ import json
 import os
 import random
 import re
+import socket
+import struct
 import threading
 import time
 import urllib.parse
@@ -32,7 +34,8 @@ import rules
 MODEL_DIR = os.environ.get("ASR_MODEL_DIR", "/model")
 LLM_BASE = os.environ.get("LLM_BASE", "http://127.0.0.1:3065/v1").rstrip("/")
 LLM_KEY = os.environ.get("LLM_KEY", "")
-LLM_MODEL = os.environ.get("LLM_MODEL", "deepseek-v4.1-flash")
+# 走网关上的模型映射 voiceremote-llm（独立通道，真实模型名不对服务层暴露）
+LLM_MODEL = os.environ.get("LLM_MODEL", "voiceremote-llm")
 ASR_THREADS = int(os.environ.get("ASR_THREADS", "2"))
 PORT = int(os.environ.get("PORT", "3070"))
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
@@ -275,9 +278,11 @@ def llm_intent(text, ctx=None):
         j = json.loads(m.group(0))
         if j.get("action") not in _ACTIONS:
             return None
+        _note_llm_ok()
         return {"action": j["action"], "target": (j.get("target") or "").strip(), "conf": 0.75}
     except Exception as e:  # noqa: BLE001
         print("[llm] err %r" % (e,), flush=True)
+        _note_llm_fail(e)
         return None
 
 
@@ -1240,6 +1245,80 @@ SITE_NAMES = {
 }
 
 # FongMi / TVBox 配置：type=3 为 CMS 采集站，搜索、剧集列表、自动下一集、历史续播全部由 FongMi 原生负责
+# ---------------------------------------------------------------- 运维告警（Bark）
+# 只在「服务不正常且自己恢复不了」时推送，避免变噪音墙。
+# 每条告警都有冷却时间；同类告警冷却期内不重复推。
+BARK_KEY = os.environ.get("BARK_KEY", "")
+BARK_BASE = os.environ.get("BARK_BASE", "https://api.day.app").rstrip("/")
+BARK_GROUP = os.environ.get("BARK_GROUP", "小团语音遥控")
+BARK_ON = bool(BARK_KEY)
+
+_state = {"llm_fail": 0, "llm_ok_at": 0.0, "last_push": {}, "boot": time.time()}
+_heartbeat = {}          # client_id -> {ts, kws_ok, status}
+_alert_lock = threading.Lock()
+ALERT_COOLDOWN = 1800    # 同类告警 30 分钟最多推一次
+
+
+def bark(title, body, group=None, level="timeSensitive", sound="bell"):
+    """发一条 Bark 通知；失败只打日志，绝不影响主流程。"""
+    if not BARK_ON:
+        return False
+    try:
+        payload = json.dumps({
+            "title": title, "body": body,
+            "group": group or BARK_GROUP,
+            "level": level, "sound": sound,
+        }).encode("utf-8")
+        req = urllib.request.Request(BARK_BASE + "/" + BARK_KEY, data=payload,
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            r.read()
+        print("[bark] sent %s | %s" % (title, body[:60]), flush=True)
+        return True
+    except Exception as e:  # noqa: BLE001
+        print("[bark] err %r" % (e,), flush=True)
+        return False
+
+
+def alert(key, title, body, cooldown=ALERT_COOLDOWN):
+    """同类告警冷却期内只推一次。key 用短标识（llm / client / asr）。"""
+    now = time.time()
+    with _alert_lock:
+        last = _state["last_push"].get(key, 0)
+        if now - last < cooldown:
+            return False
+        _state["last_push"][key] = now
+    return bark(title, body)
+
+
+def alert_clear(key):
+    """故障恢复了：清掉冷却记录，下次真出问题能立刻再通知。"""
+    with _alert_lock:
+        _state["last_push"].pop(key, None)
+
+
+LLM_FAIL_ALERT = 3      # 连续失败这么多次才告警，避免偶发抖动就推
+
+
+def _note_llm_fail(err):
+    """大模型请求失败计数；连续失败到阈值才通知（单次超时不值得吵人）。"""
+    _state["llm_fail"] = _state.get("llm_fail", 0) + 1
+    n = _state["llm_fail"]
+    print("[llm] fail count=%d" % n, flush=True)
+    if n == LLM_FAIL_ALERT:
+        alert("llm", "小团：大模型不可用",
+              "连续 %d 次请求失败（%s）。语音会退回规则匹配，理解能力下降。"
+              % (n, str(err)[:120]))
+
+
+def _note_llm_ok():
+    """一次成功就把失败计数清零，并把告警冷却也清掉。"""
+    if _state.get("llm_fail"):
+        print("[llm] recovered after %d fails" % _state["llm_fail"], flush=True)
+        _state["llm_fail"] = 0
+        alert_clear("llm")
+
+
 # ---------------------------------------------------------------- 对话日志（供后续调优）
 LOG_PATH = os.path.join(DATA_DIR, "voice_log.jsonl")
 STAT_PATH = os.path.join(DATA_DIR, "stats.json")
@@ -1383,6 +1462,123 @@ def _descriptive(text):
     """句子里有描述词/类别词 —— 那是在说"想看什么样的"，不是片名。"""
     t = clean_text(text)
     return bool(_DESC_RE.search(t))
+
+
+# ---------------------------------------------------------------- 客户端心跳
+# 客户端每 60 秒打一次 /hb。服务端据此判断「服务还活着」。
+# 关键：关机 vs 被杀 要区分开 ——
+#   关机：整机断电，心跳在「关机时间窗」里断掉（通常夜里，且之后长时间不回来）
+#   被杀：心跳断掉但设备还开着（其他网络活动仍在，或短时间内又自己起来）
+# 我们没法直接问「你关机了吗」，所以用两条软判据：
+#   1) 静默时长：< 90 秒算抖动，不通知
+#   2) 静默前最后一条心跳的「设备亮屏/在充电/时间」标记 + 当前时段
+#      —— 简单可靠的做法：静默超过阈值就推一条，但把「上次心跳时间」写清楚，
+#         并设较长冷却（默认 6 小时），关机一次最多被提醒一次。
+HB_STALE_S = 900          # 15 分钟没心跳才算掉线（够容忍睡眠/网络抖动）
+HB_ALERT_COOLDOWN = 21600 # 同类告警 6 小时冷却：关机一次只提醒一次
+
+
+def _icmp_alive(host, timeout=2.0):
+    """设备还开着吗？用原始 ICMP 探一下。
+
+    容器里没有 ping 命令，但 root 下 SOCK_RAW 可用。
+    这条判据把「关机」和「服务被杀」区分开：
+      - ping 得通但心跳断了 → 设备开着、App 被清理了 → 该通知人
+      - ping 不通 → 整机关了 → 不用打扰（关机是正常操作）
+    """
+    if not host:
+        return None
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+    except Exception:  # noqa: BLE001
+        return None            # 没有权限就放弃判定，宁可漏报也不误报
+    try:
+        s.settimeout(timeout)
+        pkt = struct.pack("!BBHHH", 8, 0, 0, 0, 0)
+        csum = 0
+        for i in range(0, len(pkt), 2):
+            w = (pkt[i] << 8) + (pkt[i + 1] if i + 1 < len(pkt) else 0)
+            csum += w
+        while csum >> 16:
+            csum = (csum & 0xffff) + (csum >> 16)
+        csum = ~csum & 0xffff
+        s.sendto(struct.pack("!BBHHH", 8, 0, csum, 0, 0), (host, 0))
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            data, addr = s.recvfrom(1024)
+            if addr[0] == host:
+                return True
+        return False
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        s.close()
+
+
+def _hb_put(cli, info, ip=None):
+    if not cli:
+        return
+    info = dict(info or {})
+    info["ts"] = time.time()
+    if ip:
+        info["ip"] = ip
+    _heartbeat[cli] = info
+
+
+def _hb_check_loop():
+    """后台巡检：客户端心跳断了就通知（带 6 小时冷却，避免关机被反复提醒）。"""
+    while True:
+        try:
+            time.sleep(60)
+            _hb_scan()
+        except Exception as e:  # noqa: BLE001
+            print("[hb] err %r" % (e,), flush=True)
+
+
+def _hb_scan():
+    """跑一轮巡检（抽出来便于测试和手动触发）。"""
+    if True:
+        try:
+            now = time.time()
+            for cli, info in list(_heartbeat.items()):
+                gap = now - info.get("ts", 0)
+                if gap < HB_STALE_S:
+                    continue
+                # 已经告过警的不要每轮重算（否则 ICMP 探测会一直打）
+                with _alert_lock:
+                    if now - _state["last_push"].get("client-" + cli, 0) < HB_ALERT_COOLDOWN:
+                        continue
+
+                last_seen = time.strftime("%m-%d %H:%M", time.localtime(info.get("ts", now)))
+                name = info.get("name") or cli[:8]
+                ip = info.get("ip") or ""
+
+                # 关键判定：设备还开着吗？
+                #  - ping 不通   → 关机/断网，属正常，不打扰
+                #  - ping 得通   → 设备开着但服务没了，这才是要人处理的
+                alive = _icmp_alive(ip) if ip else None
+                if alive is False:
+                    # 关机了：不推通知，只记一笔冷却，避免反复探测
+                    with _alert_lock:
+                        _state["last_push"]["client-" + cli] = now
+                    print("[hb] %s offline by ping (powered off?) gap=%dmin" % (name, gap // 60),
+                          flush=True)
+                    continue
+                if alive is None:
+                    # 判不了（无权限/无 IP）：按掉线通知，但措辞说明可能是关机
+                    alert("client-" + cli, "小团：语音服务可能掉线了",
+                          "设备（%s）已 %d 分钟没有心跳，最后在线 %s。"
+                          "若设备是关机状态可忽略。" % (name, int(gap // 60), last_seen),
+                          cooldown=HB_ALERT_COOLDOWN)
+                    continue
+                # 设备在线、服务没心跳 —— 需要人处理
+                alert("client-" + cli, "小团：语音服务被杀掉了",
+                      "设备（%s，%s）还在线，但语音服务已 %d 分钟没心跳（最后心跳 %s）。"
+                      "多半是被系统清掉了后台，重新点一下App「开启语音控制」即可。"
+                      % (name, ip, int(gap // 60), last_seen),
+                      cooldown=HB_ALERT_COOLDOWN)
+        except Exception as e:  # noqa: BLE001
+            print("[hb] scan err %r" % (e,), flush=True)
 
 
 def _near_command(text, threshold=0.78):
@@ -1840,6 +2036,9 @@ class H(BaseHTTPRequestHandler):
                                "wake_ack": rules.wake_ack(),
                                "last_watch": (last_watch() or {}).get("title", ""),
                                "stats": _read_stats(),
+                               "clients": {k: int(time.time() - v.get("ts", 0))
+                                           for k, v in _heartbeat.items()},
+                               "bark": BARK_ON,
                                "uptime": int(time.time() - START)})
         if u.path == "/tts":
             txt = (q.get("text", [""])[0] or "").strip()[:120]
@@ -1923,6 +2122,15 @@ class H(BaseHTTPRequestHandler):
             name = save_diag(cli, j)
             print("[diag] %s from %s" % (name, cli), flush=True)
             return self._send({"ok": True, "file": name})
+        if u.path == "/hb":
+            try:
+                j = json.loads(body.decode("utf-8", "replace") or "{}")
+            except Exception:  # noqa: BLE001
+                j = {}
+            cli = self._client_id()
+            _hb_put(cli, j, ip=self.client_address[0] if self.client_address else None)
+            alert_clear("client-" + cli)   # 回来了：清冷却，下次真掉线能立刻通知
+            return self._send({"ok": True, "ts": int(time.time())})
         if u.path == "/intent":
             try:
                 j = json.loads(body.decode("utf-8", "replace") or "{}")
@@ -1999,6 +2207,7 @@ if __name__ == "__main__":
     # 播报语预热要等网络就绪，放后台线程，失败不影响主服务
     threading.Thread(target=warm_tts, daemon=True).start()
     threading.Thread(target=warm_guides, daemon=True).start()
+    threading.Thread(target=_hb_check_loop, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)
     srv.daemon_threads = True
     print("[boot] 0.0.0.0:%d model=%s" % (PORT, MODEL_DIR), flush=True)
