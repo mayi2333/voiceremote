@@ -24,9 +24,16 @@ import android.widget.TextView;
  * 三种状态：
  *   1) thinking —— 刚被唤醒 / 正在理解，主文案下方是跳动的省略号
  *   2) typing   —— 结果出来了，文字逐字浮现（像小度那样），比整段蹦出来显得快
- *   3) idle     —— 若干秒后自动收起
+ *   3) 收起      —— 本轮结束
  *
  * 形象刻意和小度区分：小度是蓝色光球，我们是暖橙色圆标 +「团」字。
+ *
+ * 收起规则（v5.7 重做）：
+ *   卡片可见 = 本轮对话还活着，所以「任何一次 show 都必须自带兜底收起时间」。
+ *   之前 show() 不带计时器，靠调用方自己记着 hideAfterSpeech —— 只要有一条分支
+ *   忘了（比如「没找到这个节目」「没事了」），卡片就会永远挂在屏幕上。
+ *   现在：普通结果按字数估时自动收起；多轮反问（等老人回答）用 showHold 保持，
+ *   由唤醒超时来收；所有路径最长 45 秒也会自动消失，绝不可能卡死。
  */
 final class Overlay {
 
@@ -37,21 +44,19 @@ final class Overlay {
     private static TextView subText;
     private static TextView dots;
     private static final Handler ui = new Handler(Looper.getMainLooper());
-    /**
-     * 卡片可见 = 本轮对话还活着。
-     *
-     * 所以这里「不按定时器自动收起」：只有两种情况会收
-     *   1) 本轮操作已经执行完  （由 exec 结束后调 hideNow）
-     *   2) 本轮超时           （由 wakeTimeout 调 hideNow）
-     * 收起后必须重新喊唤醒词才会进入下一轮 —— 这样「看到卡片 = 可以直接说话」
-     * 才是一致的，不会再出现"卡片没了但还能接着说"的混乱。
-     */
     private static final String[] FRAMES = {"·", "··", "···"};
 
     /** 卡片被收起时回调（用来结束本轮对话窗口）。 */
     static volatile Runnable onClosed;
 
     private static boolean thinking = false;
+    /** 当前这张卡片是不是「留着等老人接话」的（反问 / 只说唤醒词）。 */
+    private static boolean holding = false;
+    /** 播报预计结束时刻（由 VoiceService 在真正起播时写入）。 */
+    private static volatile long speechUntil = 0;
+    private static long askedAt = 0;
+    /** 每弹一张新卡片 +1：延迟收起的任务发现变了就作废，避免收掉新的一轮。 */
+    private static int gen = 0;
     private static int frame = 0;
 
     // 逐字浮现用的状态
@@ -90,17 +95,87 @@ final class Overlay {
         }
     }
 
-    /** 结果播报：主文案逐字浮现，若干秒后自动收起。 */
+    /**
+     * 结果播报：主文案逐字浮现，按字数估时后自动收起。
+     * 任何调用方都不用再记着去收 —— 卡片自己会走，绝不会挂在屏幕上。
+     */
     static void show(Context ctx, final String main, final String sub) {
-        // 按字数估算播报时长（中文约 5 字/秒），再加 2 秒余量。
-        // 之前固定 4.2 秒，长句（"你说的是哆啦A梦A，还是哆啦A梦B？"）播到一半卡片就没了。
-        render(ctx, main, sub, false);
+        render(ctx, main, sub, false, estMs(main), false);
     }
 
-
+    /** 指定兜底时长的普通结果卡片（例如「正在打开影视」要等端口，可能 7 秒）。 */
+    static void showFor(Context ctx, final String main, final String sub, long ms) {
+        render(ctx, main, sub, false, ms, false);
+    }
 
     /**
-     * 本轮结束，收起卡片（并且只有这里会让卡片消失）。
+     * 需要「卡片留着等老人接话」的场景（反问选哪个、只说唤醒词等指令）。
+     * 不用估时收起，由 VoiceService 的唤醒超时来收；45 秒兜底，防任何意外卡死。
+     */
+    static void showHold(Context ctx, final String main, final String sub) {
+        render(ctx, main, sub, false, 45000, true);
+    }
+
+    /** 播报真正起播时由 VoiceService 告知预计结束时刻，收卡片按它来算。 */
+    static void noteSpeech(long until) {
+        speechUntil = until;
+    }
+
+    /**
+     * 播报结束后收卡片（执行完 / 报错 / 没找到 时调用）。
+     * 正在「等老人接话」的卡片不收 —— 那是多轮对话，收了他就没法回答了。
+     *
+     * 播报是异步的（要先去网关取 mp3），调用时 quietUntil 可能还是 0，
+     * 所以要等它被设上再按「播报结束 + 400ms」收，避免卡片先没了声音还在响。
+     * 用 gen 防串台：等待期间如果又弹了新卡片（新的一轮），这次收起就作废。
+     */
+    static void hideAfterSpeech(final long quietUntil, final long maxMs) {
+        askedAt = System.currentTimeMillis();
+        ui.post(new Runnable() {
+            /** 第一次执行时记下卡片代号（此时本轮 render 已经跑完，FIFO 保证）。 */
+            private int myGen = -1;
+
+            @Override
+            public void run() {
+                try {
+                    if (myGen < 0) myGen = gen;
+                    if (myGen != gen) return;          // 期间弹了新卡片，这次收起作废
+                    if (holding) return;               // 等老人回答，不收
+                    long now = System.currentTimeMillis();
+                    long cur = speechUntil;
+                    long delay;
+                    if (cur > now) {
+                        delay = cur - now + 400;       // 正在播：播完再收
+                    } else if (cur > 0) {
+                        delay = 900;                   // 早就播完了：稍等就收
+                    } else if (now - askedAt < 6000) {
+                        // 播报还没起（mp3 还在路上）：250ms 后再看一次，最多等 6 秒
+                        ui.postDelayed(this, 250);
+                        return;
+                    } else {
+                        delay = 1200;
+                    }
+                    if (delay > maxMs) delay = maxMs;
+                    if (delay < 800) delay = 800;
+                    ui.removeCallbacks(hideTask);
+                    ui.postDelayed(hideTask, delay);
+                } catch (Exception ignored) {
+                }
+            }
+        });
+    }
+
+    /** 按字数估播报时长（中文约 5 字/秒），再加 2.4 秒余量，最短 4.2 秒。 */
+    private static long estMs(String main) {
+        int n = main == null ? 0 : main.length();
+        long ms = 2600 + n * 240L;
+        if (ms < 4200) ms = 4200;
+        if (ms > 12000) ms = 12000;
+        return ms;
+    }
+
+    /**
+     * 本轮结束，收起卡片。
      * 收起后本轮对话即告结束，必须重新喊唤醒词。
      */
     static void hideNow() {
@@ -110,6 +185,8 @@ final class Overlay {
                 try {
                     boolean wasVisible = card != null && card.getVisibility() == View.VISIBLE;
                     thinking = false;
+                    holding = false;
+                    gen++;                    // 让还在轮询的 hideAfterSpeech 作废
                     ui.removeCallbacks(dotTask);
                     ui.removeCallbacks(hideTask);
                     ui.removeCallbacks(typeTask);
@@ -118,26 +195,6 @@ final class Overlay {
                         Runnable cb = onClosed;
                         if (cb != null) cb.run();
                     }
-                } catch (Exception ignored) {
-                }
-            }
-        });
-    }
-
-    /**
-     * 等播报说完再收卡片。
-     * @param quietUntil 收音被屏蔽到的时刻（播报结束时间点）
-     * @param maxMs      最多等多久，防止长句把卡片挂太久
-     */
-    static void hideAfterSpeech(final long quietUntil, final long maxMs) {
-        ui.post(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    long left = quietUntil - System.currentTimeMillis();
-                    if (left <= 0) left = 500;
-                    ui.removeCallbacks(hideTask);
-                    ui.postDelayed(hideTask, Math.min(maxMs, left + 400));
                 } catch (Exception ignored) {
                 }
             }
@@ -158,7 +215,7 @@ final class Overlay {
      * 不等云端结果，先把「听到了」这件事告诉老人。
      */
     static void wake(Context ctx) {
-        render(ctx, "我在", "正在听", true);
+        render(ctx, "我在", "正在听", true, 30000, false);
     }
 
     /**
@@ -166,11 +223,11 @@ final class Overlay {
      * 之前这里传「好的」，会让弹层从「我在」跳成「好的」，看着像闪了一下。
      */
     static void thinking(Context ctx, final String sub) {
-        render(ctx, null, sub, true);
+        render(ctx, null, sub, true, 30000, false);
     }
 
     private static void render(final Context ctx, final String main, final String sub,
-                               final boolean pending) {
+                               final boolean pending, final long autoHideMs, final boolean hold) {
         if (!canDraw(ctx)) return;
         final Context app = ctx.getApplicationContext();
         ui.post(new Runnable() {
@@ -180,6 +237,10 @@ final class Overlay {
                     build(app);
                     if (mainText == null) return;
 
+                    // 新的一轮：旧卡片留下的延迟收起任务全部作废
+                    gen++;
+                    speechUntil = 0;           // 新一轮的播报还没开始
+                    holding = hold;
                     boolean hasSub = sub != null && !sub.isEmpty();
                     subText.setText(hasSub ? sub : "");
                     subText.setVisibility(hasSub ? View.VISIBLE : View.GONE);
@@ -197,7 +258,7 @@ final class Overlay {
                         dots.setVisibility(View.VISIBLE);
                         ui.postDelayed(dotTask, 280);
                     } else {
-                        // 出结果：逐字浮现，读完自己停
+                        // 出结果：逐字浮现
                         if (dots != null) dots.setVisibility(View.GONE);
                         startType(main == null ? "" : main);
                     }
@@ -206,9 +267,9 @@ final class Overlay {
                         card.setVisibility(View.VISIBLE);
                         playIn();
                     }
-                    // 不再自动收起：卡片可见就代表本轮对话还活着，
-                    // 由 exec 执行完或超时后显式调用 hideNow()。
+                    // 兜底收起：哪怕调用方忘了收，到点也会自己消失
                     ui.removeCallbacks(hideTask);
+                    if (autoHideMs > 0) ui.postDelayed(hideTask, autoHideMs);
                 } catch (Exception ignored) {
                     // 权限被撤、系统限制等情况静默失败
                 }
@@ -234,23 +295,6 @@ final class Overlay {
             }
         };
         ui.postDelayed(typeTask, 30);
-    }
-
-    /** 只把卡片收起来（唤醒超时、说「没事了」时用）。 */
-    static void dismiss() {
-        ui.post(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    thinking = false;
-                    ui.removeCallbacks(dotTask);
-                    ui.removeCallbacks(hideTask);
-                    ui.removeCallbacks(typeTask);
-                    if (card != null) card.setVisibility(View.GONE);
-                } catch (Exception ignored) {
-                }
-            }
-        });
     }
 
     private static void build(Context app) {
