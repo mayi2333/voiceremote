@@ -22,6 +22,8 @@ public class BootReceiver extends BroadcastReceiver {
             return;
         }
         SharedPreferences sp = context.getSharedPreferences("cfg", Context.MODE_PRIVATE);
+        // 只有用户在 App 里开着「语音控制」时才自启；关掉后重启也不再自己跑起来
+        if (!sp.getBoolean("enabled", true)) return;
         if (!sp.getBoolean("autostart", true)) return;
 
         try {
