@@ -47,27 +47,6 @@
             </intent-filter>
         </activity>
 
-        <!-- 小团桌面：可选把本应用设为系统桌面（Launcher）。
-             默认 enabled=false —— 不参与 HOME 解析，避免老人按主页时弹出「选择桌面」；
-             只有在 App 里点了「小团桌面」后才会由代码启用。
-             设为默认桌面后，解锁 / 开机 / 按主页键系统都会启动它，
-             onResume 里拉起语音服务 —— 连 force-stop 都能救回来。 -->
-        <activity
-            android:name=".HomeActivity"
-            android:exported="true"
-            android:enabled="false"
-            android:launchMode="singleTask"
-            android:stateNotNeeded="true"
-            android:excludeFromRecents="true"
-            android:configChanges="orientation|screenSize|keyboardHidden"
-            android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.HOME" />
-                <category android:name="android.intent.category.DEFAULT" />
-            </intent-filter>
-        </activity>
-
         <service
             android:name=".VoiceService"
             android:exported="false"
