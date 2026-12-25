@@ -184,6 +184,12 @@ public class VoiceService extends Service {
     private void ackNow() {
         STATUS = "我在听…";
         Overlay.wake(this);
+        // 唤醒即亮屏：之前只有 exec 里才 wakeScreen，喊了唤醒词屏幕还是黑的，
+        // 老人以为没反应；对话过程中屏幕超时熄灭后也没人再点亮它。
+        try {
+            if (!isScreenOn(this) || isLocked(this)) wakeScreen(this, false);
+        } catch (Throwable ignored) {
+        }
     }
 
     private static final int LOG_KEEP_CHARS = 12000;   // 内存里多留一些，上传诊断时用
@@ -529,9 +535,12 @@ public class VoiceService extends Service {
             byte[] pcm = toBytes(buf, n);
 
             boolean inWindow = kwsOn && System.currentTimeMillis() - wakeAt < wakeWindow;
-            // 只有刚喊完这一小段时间才开录：再往后电视已经起播，
-            // 继续开着只会把电视对白当指令收进来
-            boolean listenNow = inWindow && System.currentTimeMillis() - wakeAt < WAKE_LISTEN_MS;
+            // 开录时长：普通唤醒只有前 4.2 秒（再往后电视已经起播，继续开着会捡到电视对白）；
+            // 但「反问选哪一个」这种多轮场景要整段窗口都能收音 ——
+            // 之前 listenNow 硬用 WAKE_LISTEN_MS，澄清窗口拉到 18 秒也没用，
+            // 老人 5 秒后回答「随便放一个」就完全收不到。
+            long listenFor = wakeWindow > WAKE_LISTEN_MS ? wakeWindow : WAKE_LISTEN_MS;
+            boolean listenNow = inWindow && System.currentTimeMillis() - wakeAt < listenFor;
             // 只把「没在收句子」的帧算进噪声分布：老人自己的声音不能污染基线。
             // 电视外放会被算进来——这正是我们要的，它本来就该算作"环境声"。
             if (!active && !handling) {
@@ -751,6 +760,11 @@ public class VoiceService extends Service {
             wakeAt = System.currentTimeMillis();
             wakeWindow = CLARIFY_MS;
             armWakeTimeout();
+            // 反问期间屏幕可能已经超时熄了，重新点亮，否则老人看不到「你说的是哪一个」
+            try {
+                if (!isScreenOn(this) || isLocked(this)) wakeScreen(this, false);
+            } catch (Throwable ignored) {
+            }
             Overlay.show(this, reply.isEmpty() ? "你是想看哪一个？" : reply, text);
             speak(reply);
             return;
