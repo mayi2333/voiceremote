@@ -67,6 +67,14 @@ public class VoiceService extends Service {
     private static final long WAKE_LISTEN_MS = 4200;    // 窗口内真正开录的时间，之后只保留唤醒能力
     private static final long CLARIFY_MS = 18000;       // 反问后等老人回答，窗口放宽
     private static final long ACK_WAIT_MS = 900;         // 唤醒后等这么久还没听到人声，就应「我在」
+    /**
+     * 播报结束后额外给的接话时间。
+     *
+     * wakeTimeout 在播报期间会顺延（quietUntil），但播完之后「idle 已经超过 wakeWindow」，
+     * 会立刻收卡片 —— 老人刚听完「没找到XXX」，还没来得及开口，卡片就没了。
+     * 所以凡是要老人接话的回复，窗口都要额外加上这一段。
+     */
+    private static final long SPEECH_GRACE_MS = 4000;
 
     public static volatile boolean RUNNING = false;
     public static volatile String STATUS = "未启动";
@@ -90,20 +98,31 @@ public class VoiceService extends Service {
         return t > 0 && now - t < 20000;
     }
 
-    /** 拉起语音服务（看门狗 / 开机 / 回到前台 共用）。 */
+    /** 拉起语音服务（看门狗 / 开机 / 回到前台 / 各类守护服务共用）。 */
     static void kick(Context ctx) {
+        Context app = ctx.getApplicationContext();
         try {
-            Intent svc = new Intent(ctx.getApplicationContext(), VoiceService.class);
+            Intent svc = new Intent(app, VoiceService.class);
             svc.setAction("kick");
-            if (Build.VERSION.SDK_INT >= 26) ctx.getApplicationContext().startForegroundService(svc);
-            else ctx.getApplicationContext().startService(svc);
+            if (Build.VERSION.SDK_INT >= 26) app.startForegroundService(svc);
+            else app.startService(svc);
+            return;
         } catch (Throwable t) {
-            log("拉起服务失败: " + t);
+            log("拉起服务失败(foreground): " + t);
+        }
+        // Android 12+ 在后台调 startForegroundService 可能被拒；
+        // 退回普通 startService（若服务已在运行，这次调用只会触发 onStartCommand，无害）。
+        try {
+            app.startService(new Intent(app, VoiceService.class).setAction("kick"));
+        } catch (Throwable t2) {
+            log("拉起服务失败(service): " + t2);
         }
     }
 
     private volatile boolean stop = false;
     private Thread worker;
+    private Thread hbThread;
+    private Thread selfWatchThread;
     private AudioRecord recorder;
     private android.media.audiofx.AcousticEchoCanceler aec;
     private android.media.audiofx.NoiseSuppressor ns;
@@ -121,8 +140,11 @@ public class VoiceService extends Service {
     // 与循环里的局部 active 同步：ackTask 在别的线程判断"老人是不是已经在说了"
     private volatile boolean capturing = false;
     // 正在等服务端结果：这段时间收到的全是电视/环境声，一律丢弃。
-    // 不加这个的话，指令刚上传、影视还没起播，主循环就会把电视声当成下一句结算。
+    // 不带 EPOCH 的话会出问题：上一句还在处理，老人又喊了一声，新一轮的录音
+    // 会被这里的 handling 标志整段吞掉（老人喊完发现没反应）。
     private volatile boolean handling = false;
+    /** handling 属于哪一轮；旧一轮收尾时不能把新一轮的 handling 清掉。 */
+    private volatile int handlingEpoch = -1;
     private volatile long wakeWindow = WAKE_WINDOW_MS;
     private volatile long quietUntil = 0;          // 播报期间不收音，避免把自己的声音当指令
     // 执行队列：影视操作串行跑。收音线程只负责录和上传，
@@ -155,15 +177,27 @@ public class VoiceService extends Service {
                 ui.postDelayed(this, quietUntil - now + 120);
                 return;
             }
+            // 老人正在说：窗口到点也不能把卡片收掉（他话还没说完），
+            // 边说边消失看着像「被掐断」，等这句录完再说。
+            if (capturing || handling) {
+                ui.postDelayed(this, 400);
+                return;
+            }
             long idle = now - wakeAt;
             if (idle < wakeWindow) {
                 ui.postDelayed(this, wakeWindow - idle + 60);
                 return;
             }
+            // 刚播完还在接话宽限期里：别收，老人可能正在组织语言
+            if (now < quietUntil + SPEECH_GRACE_MS) {
+                ui.postDelayed(this, quietUntil + SPEECH_GRACE_MS - now + 120);
+                return;
+            }
             wakeAt = 0;
             wakeWindow = WAKE_WINDOW_MS;
             needAck = false;
-            Overlay.hideNow();
+            // 超时 = 本轮确实结束了，走 endRound（会触发 onClosed 做收尾）
+            Overlay.endRound();
             STATUS = "监听中（等唤醒词）";
             log("唤醒后没听到指令，已自动取消");
         }
@@ -371,6 +405,9 @@ public class VoiceService extends Service {
 
     /** 心跳：每 60 秒告诉服务端「我还活着」。服务端据此判断是否要告警。 */
     private void startHeartbeat() {
+        // 防重复：onStartCommand 可能被多次调用（看门狗/前台恢复都会进来），
+        // 每来一次就新起一个线程的话，心跳会变成 2 份、3 份……白白多耗电。
+        if (hbThread != null && hbThread.isAlive()) return;
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
@@ -395,6 +432,7 @@ public class VoiceService extends Service {
             }
         }, "voice-hb");
         t.setDaemon(true);
+        hbThread = t;
         t.start();
     }
 
@@ -408,6 +446,7 @@ public class VoiceService extends Service {
      * AlarmManager + 开机广播 + App 回到前台 三条路拉回来。
      */
     private void startSelfWatch() {
+        if (selfWatchThread != null && selfWatchThread.isAlive()) return;
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
@@ -420,6 +459,9 @@ public class VoiceService extends Service {
                     if (stop) return;
                     try {
                         long last = LAST_TICK;
+                        // 启动 30 秒内不判：麦克风初始化 + 模型加载要时间，
+                        // 这段时间本来就可能没有音频进来。
+                        if (System.currentTimeMillis() - STARTED_AT < 30000) continue;
                         boolean stuck = last > 0 && System.currentTimeMillis() - last > 30000;
                         if (stuck) {
                             log("看门狗：30 秒没有音频进来，重启收音");
@@ -431,6 +473,7 @@ public class VoiceService extends Service {
             }
         }, "voice-selfwatch");
         t.setDaemon(true);
+        selfWatchThread = t;
         t.start();
     }
 
@@ -459,13 +502,11 @@ public class VoiceService extends Service {
     @Override
     public void onTaskRemoved(Intent rootIntent) {
         log("任务被移除，尝试重启服务");
-        try {
-            Intent i = new Intent(getApplicationContext(), VoiceService.class);
-            i.setAction("restart");
-            if (Build.VERSION.SDK_INT >= 26) getApplicationContext().startForegroundService(i);
-            else getApplicationContext().startService(i);
-        } catch (Throwable t) {
-            log("重启失败: " + t);
+        // 此时进程还活着（回调在主进程内），只是任务卡片被划掉；
+        // 用统一的 kick()，Android 12+ 后台限制时还能退回 startService。
+        if (sp == null || (sp.getBoolean("enabled", true) && sp.getBoolean("autostart", true))) {
+            kick(getApplicationContext());
+            WatchdogReceiver.schedule(this);
         }
         super.onTaskRemoved(rootIntent);
     }
@@ -487,6 +528,16 @@ public class VoiceService extends Service {
             restartLoop();
             return START_STICKY;
         }
+        // 线程还活着但处在「崩溃重试的 sleep」里（RUNNING=false）：
+        // 它自己会醒过来重建收音，这里绝不能再建一个线程 —— 两个线程抢同一个麦克风，
+        // 会一个拿不到数据、一个反复失败，表现就是「时好时坏」。
+        if (worker != null && worker.isAlive()) {
+            notifyForeground();
+            log("收音线程正在重试中，不重复启动");
+            return START_STICKY;
+        }
+        // 线程死了但对象还在：置空，走下面的完整初始化（新建一个干净的）
+        worker = null;
         notifyForeground();
         acquireCpuLock();
         RUNNING = true;
@@ -501,11 +552,18 @@ public class VoiceService extends Service {
         STATUS = "启动中…";
         log("服务启动");
         // 卡片收起 = 本轮对话结束：清掉免唤醒窗口，下句话必须重新喊唤醒词。
-        // 这样「看得到卡片就能直接说」是唯一规则，不会再出现卡片没了还能接着说。
+        //
+        // 加一道「刚唤醒保护」：hideNow 是异步 post 的，执行时老人可能刚好又喊了一声
+        // （wakeAt 距现在 < 1.2 秒）。此时不能清窗口 —— 那是新一轮的唤醒，清了他就白喊了。
+        // 这类竞态在日志上完全看不出来（服务一切正常），但老人感受就是「喊了没反应」。
         Overlay.onClosed = new Runnable() {
             @Override
             public void run() {
-                if (wakeAt == 0) return;
+                long age = System.currentTimeMillis() - wakeAt;
+                if (wakeAt > 0 && age < 1200) {
+                    log("卡片收起时刚有新唤醒（" + age + "ms），保留新一轮窗口");
+                    return;
+                }
                 wakeAt = 0;
                 wakeWindow = WAKE_WINDOW_MS;
                 needAck = false;
@@ -788,6 +846,11 @@ public class VoiceService extends Service {
                     preLen = 0;
                     // 新唤醒 = 新指令：把上一条还没做完的操作全部丢弃
                     EPOCH++;
+                    // 关键：新一轮不能被上一轮的 handling 挡住收音。
+                    // 上一轮的结果回来时会发现 reqEpoch != EPOCH 自己丢掉；
+                    // 这里的 handling 如果不放开，老人喊完唤醒词说的那句话会被整段吞掉。
+                    handling = false;
+                    handlingEpoch = -1;
                     dropPendingOps();
                     continue;
                 }
@@ -807,7 +870,6 @@ public class VoiceService extends Service {
                 preLen = 0;
                 continue;
             }
-
             if (!active) {
                 if (kwsOn) {
                     // 窗口内听到明显高于噪声的声音：老人开始说指令了。
@@ -887,7 +949,9 @@ public class VoiceService extends Service {
             lastFire = System.currentTimeMillis();
 
             STATUS = "识别中…";
+            final int myEpoch = EPOCH;
             handling = true;
+            handlingEpoch = myEpoch;
             // 立刻关掉免唤醒窗口：从这一刻到结果返回之间收到的都是电视声，
             // 不能再收进来当下一句；窗口由 handle 按结果决定是否重开。
             wakeAt = 0;
@@ -901,11 +965,16 @@ public class VoiceService extends Service {
                 @Override
                 public void run() {
                     try {
-                        handle(data, woken);
+                        handle(data, woken, myEpoch);
                     } catch (Exception e) {
                         log("处理失败: " + e);
                     } finally {
-                        handling = false;
+                        // 只清自己这一轮的标志：如果老人已经重新唤醒、新一轮接手了，
+                        // 绝不能把新一轮的 handling 清掉（那会让旧结果重新干扰收音）。
+                        if (handlingEpoch == myEpoch) {
+                            handling = false;
+                            handlingEpoch = -1;
+                        }
                     }
                 }
             }, "voice-handle").start();
@@ -914,7 +983,7 @@ public class VoiceService extends Service {
         releaseRecorder();
     }
 
-    private void handle(byte[] pcm, boolean woke) throws Exception {
+    private void handle(byte[] pcm, boolean woke, int reqEpoch) throws Exception {
         String host = sp.getString("server", "192.168.1.204:3070").trim();
         // 只读缓存，不扫端口：全扫最坏 2.5 秒，这段只是为了上报电视状态，
         // 不该让老人多等 —— 真正的端口探测留给真正要驱动影视的 exec()。
@@ -932,11 +1001,11 @@ public class VoiceService extends Service {
             resp = post(host, "/voice", pcm, "application/octet-stream", state, woke);
         } catch (java.net.SocketTimeoutException te) {
             log("服务端超时");
-            if (woke) speakFail("网络有点慢，再说一遍", "响应超时", host);
+            if (woke && reqEpoch == EPOCH) speakFail("网络有点慢，再说一遍", "响应超时", host);
             return;
         } catch (Exception e) {
             log("连不上服务端: " + e);
-            if (woke) speakFail("网络好像断了，等一下再喊", "连不上服务器", host);
+            if (woke && reqEpoch == EPOCH) speakFail("网络好像断了，等一下再喊", "连不上服务器", host);
             return;
         }
 
@@ -945,7 +1014,7 @@ public class VoiceService extends Service {
             j = new JSONObject(resp);
         } catch (Exception e) {
             log("返回格式异常: " + resp);
-            if (woke) speakFail("服务出了点问题，等一下再喊", "返回格式异常", host);
+            if (woke && reqEpoch == EPOCH) speakFail("服务出了点问题，等一下再喊", "返回格式异常", host);
             return;
         }
 
@@ -957,6 +1026,12 @@ public class VoiceService extends Service {
         long srvListen = j.optLong("listen_ms", 0);
         long cost = System.currentTimeMillis() - t0;
         log("听: " + text + " -> " + action + "（" + cost + "ms）");
+
+        // 这是上一轮的旧结果：老人已经重新唤醒了，别再拿它弹窗/播报去盖掉新一轮
+        if (reqEpoch != EPOCH) {
+            log("上一条结果已过期（期间有新唤醒），丢弃：" + action);
+            return;
+        }
 
         // 没唤醒就不出声：电视里的说话、厨房的动静都不该换来一句「没听清」
         if ("no-wake".equals(via)) {
@@ -999,22 +1074,29 @@ public class VoiceService extends Service {
             return;
         }
         if ("dismiss".equals(action)) {
-            // 老人明确说「没事了」：收起窗口，别让下一句电视声又被当成指令
+            // 老人明确说「没事了」：这是本轮真正结束 —— 立刻清窗口、收卡片。
+            // 不走 hideAfterSpeech：他说完「好」就不该再等了，下一句必须重新喊唤醒词。
             wakeAt = 0;
             wakeWindow = WAKE_WINDOW_MS;
             ui.removeCallbacks(wakeTimeout);
+            ui.removeCallbacks(ackTask);
             Overlay.show(this, reply.isEmpty() ? "好" : reply, text);
             speak(reply.isEmpty() ? "好" : reply);
-            // 说完就收：之前这条分支只弹不收，卡片会一直挂在屏幕上
             Overlay.hideAfterSpeech(quietUntil, 6000);
             return;
         }
         if ("none".equals(action)) {
             if (!reply.isEmpty()) {
-                Overlay.show(this, reply, text);
+                // 「没找到XXX」之后老人十有八九会立刻换个说法再说一遍。
+                // 这里不能按「本轮结束」处理：卡片要保持住、窗口也要重开，
+                // 否则他补的那句话根本收不到（以前的表现就是「说没找到，再说就没反应」）。
+                Overlay.showHold(this, reply, text);
                 speak(reply);
-                // 没听懂 / 没找到 也是「本轮结束」，播完就收（同样以前会卡住不消失）
-                Overlay.hideAfterSpeech(quietUntil, 8000);
+                if (!"no-wake".equals(via)) {
+                    wakeAt = System.currentTimeMillis();
+                    wakeWindow = WAKE_WINDOW_MS;
+                    armWakeTimeout();
+                }
             } else {
                 Overlay.hideNow();
             }
@@ -1041,7 +1123,11 @@ public class VoiceService extends Service {
         speak(reply.isEmpty() ? text : reply);
         // 执行阶段不再屏蔽收音：免唤醒窗口已经关掉了（wakeAt=0），
         // 这段时间只有重新喊「小团小团」才会再收话，不会再捡到电视声。
-        handling = false;
+        // 只清自己这一轮的 handling：期间若已重新唤醒，新一轮的标志不能动。
+        if (handlingEpoch == reqEpoch) {
+            handling = false;
+            handlingEpoch = -1;
+        }
         final Context ctx0 = this;
         final JSONObject jobj = j;
         final SharedPreferences sp0 = sp;
@@ -1068,12 +1154,17 @@ public class VoiceService extends Service {
         });
     }
 
-    /** 异常时既出声又弹层，让老人知道发生了什么。 */
+    /**
+     * 异常时既出声又弹层，让老人知道发生了什么。
+     *
+     * 注意这里用 showHold：说「再说一遍」之后老人会马上重复一遍，
+     * 卡片要是说完就收（＝本轮结束），他重复的话就听不到了。
+     * 保持到窗口超时 / 他真说了为止。
+     */
     private void speakFail(String say, String sub, String detail) {
         STATUS = "监听中（等唤醒词）";
-        Overlay.show(this, say, detail == null || detail.isEmpty() ? sub : detail);
+        Overlay.showHold(this, say, detail == null || detail.isEmpty() ? sub : detail);
         speak(say);
-        Overlay.hideAfterSpeech(quietUntil, 8000);
         // 报错后重新给一个窗口：老人通常会立刻再说一遍，不该逼他重新喊唤醒词
         wakeAt = System.currentTimeMillis();
         wakeWindow = WAKE_WINDOW_MS;
@@ -1306,9 +1397,9 @@ public class VoiceService extends Service {
         if (tts == null || s == null || s.isEmpty()) return;
         try {
             if (hold) {
-            quietUntil = System.currentTimeMillis() + 700 + s.length() * 240L;
-            Overlay.noteSpeech(quietUntil);
-        }
+                quietUntil = System.currentTimeMillis() + 700 + s.length() * 240L;
+                Overlay.noteSpeech(quietUntil);
+            }
             tts.speak(s, TextToSpeech.QUEUE_FLUSH, null, "vr");
         } catch (Exception ignored) {
         }
