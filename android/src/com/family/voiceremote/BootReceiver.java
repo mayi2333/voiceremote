@@ -33,7 +33,7 @@ public class BootReceiver extends BroadcastReceiver {
         if (!sp.getBoolean("autostart", true)) return;
 
         try {
-            VoiceService.kick(context);
+            VoiceService.kick(context, "开机自启");
             WatchdogReceiver.schedule(context);
             KeepJobService.schedule(context);
         } catch (Throwable t) {
