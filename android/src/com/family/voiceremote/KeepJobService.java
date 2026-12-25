@@ -44,12 +44,23 @@ public class KeepJobService extends JobService {
         return false;
     }
 
-    /** 排周期任务（幂等）。 */
+    /** 排周期任务（幂等：已经在排队就不要重复排）。 */
     static void schedule(Context ctx) {
         if (Build.VERSION.SDK_INT < 24) return;   // minSdk 24，这里只是保险
         try {
             JobScheduler js = (JobScheduler) ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE);
             if (js == null) return;
+            // 关键：JobScheduler 用同一个 jobId 再 schedule 一次会「重置」周期计时。
+            // 看门狗每 60 秒会调到这里一次，如果无脑重排，15 分钟的周期永远走不完，
+            // 这个守护任务就永远不会触发。所以先查一下是不是已经在队列里。
+            if (Build.VERSION.SDK_INT >= 24) {
+                JobInfo cur = js.getPendingJob(JOB_ID);
+                if (cur != null) {
+                    // 已经排上了。但如果周期不对（老版本排的 / 被系统改写），补一次。
+                    if (cur.getIntervalMillis() == PERIOD_MS) return;
+                    js.cancel(JOB_ID);
+                }
+            }
             JobInfo.Builder b = new JobInfo.Builder(JOB_ID,
                     new ComponentName(ctx.getApplicationContext(), KeepJobService.class));
             b.setPeriodic(PERIOD_MS);
