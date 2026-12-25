@@ -8,9 +8,10 @@ export JAVA_HOME="$ROOT/tools/jdk_tmp/jdk-21.0.13.1+2"
 BT="$ROOT/tools/sdk/build-tools/35.0.0"
 AJ="$ROOT/tools/sdk/platforms/android-34/android.jar"
 SJ="$ROOT/tools/sherpa/aar/classes.jar"   # sherpa-onnx 的 Java 包装类（Kws 依赖）
+KT="$ROOT/tools/kt/kotlin-stdlib.jar"     # 上面那些类是用 Kotlin 写的，运行时必须一起进 dex
 OUT="android/build"
-VER_CODE=13
-VER_NAME=4.4
+VER_CODE=14
+VER_NAME=4.5
 
 rm -rf "$OUT"
 mkdir -p "$OUT/classes" "$OUT/dex" dist
@@ -38,10 +39,13 @@ echo '[3] jar'
 "$JAVA_HOME/bin/jar" cf "$OUT/classes.jar" -C "$OUT/classes" .
 
 echo '[4] d8 (build-tools 35，34 的 d8 对匿名内部类会 NPE)'
+# 关键：sherpa 的 Java 包装类是用 Kotlin 写的，必须连 kotlin-stdlib 一起进 dex，
+# 否则 Kws.init 会抛 NoClassDefFoundError(kotlin/jvm/internal/Intrinsics)，
+# 表现为「唤醒词模型不可用」。
 {
   echo '@echo off'
   echo "set JAVA_HOME=$(cygpath -w "$JAVA_HOME")"
-  echo "call \"$(cygpath -w "$BT/d8.bat")\" --release --min-api 24 --lib \"$(cygpath -w "$AJ")\" --output \"$(cygpath -w "$OUT/dex")\" \"$(cygpath -w "$OUT/classes.jar")\""
+  echo "call \"$(cygpath -w "$BT/d8.bat")\" --release --min-api 24 --lib \"$(cygpath -w "$AJ")\" --output \"$(cygpath -w "$OUT/dex")\" \"$(cygpath -w "$OUT/classes.jar")\" \"$(cygpath -w "$SJ")\" \"$(cygpath -w "$KT")\""
 } > "$OUT/d8.bat"
 cmd //c "$(cygpath -w "$OUT/d8.bat")"
 ls -la "$OUT/dex"
