@@ -52,6 +52,9 @@ public class VoiceService extends Service {
     private static final double FLOOR_MAX = 0.12;       // 绝对上限：再吵也不超过此值（否则老人得喊破嗓子）
     private static final int NOISE_WIN = 40;            // 噪声统计窗口：40 帧 × 160ms ≈ 6.4 秒
     private static final int MIN_SPEECH_MS = 420;       // 有效语音最短时长
+    // 唤醒之后的最低说话时长：只喊了唤醒词就闭嘴时，这段音频里没有指令，
+    // 绝不能上传（ASR 对静音会产生幻听，服务端拿去搜片就是「没找到还起」）。
+    private static final int MIN_SPEECH_AFTER_WAKE_MS = 260;
     private static final int SILENCE_END_MS = 620;      // 静音多久判定说完
     private static final int SILENCE_AFTER_WAKE_MS = 950; // 唤醒后放宽，容纳「小团小团…看中央一台」中间的停顿
     private static final int MAX_RECORD_MS = 6000;      // 单句上限
@@ -63,6 +66,7 @@ public class VoiceService extends Service {
     private static final long WAKE_WINDOW_MS = 6500;    // 唤醒后等指令的时间，超时自动取消（对齐小度）
     private static final long WAKE_LISTEN_MS = 4200;    // 窗口内真正开录的时间，之后只保留唤醒能力
     private static final long CLARIFY_MS = 18000;       // 反问后等老人回答，窗口放宽
+    private static final long ACK_WAIT_MS = 900;         // 唤醒后等这么久还没听到人声，就应「我在」
 
     public static volatile boolean RUNNING = false;
     public static volatile String STATUS = "未启动";
@@ -83,6 +87,12 @@ public class VoiceService extends Service {
     private android.os.PowerManager.WakeLock cpuLock;
     private Kws kws;
     private volatile long wakeAt = 0;
+    // 「只喊了唤醒词」的本地应答标志：命中唤醒词后如果整段没听到有效人声，
+    // 说明老人只是喊了一声在等回应 —— 这时由本地直接播「我在」，
+    // 不再把静音上传给服务端（那会得到 ASR 幻听）。
+    private volatile boolean needAck = false;
+    // 与循环里的局部 active 同步：ackTask 在别的线程判断"老人是不是已经在说了"
+    private volatile boolean capturing = false;
     // 正在等服务端结果：这段时间收到的全是电视/环境声，一律丢弃。
     // 不加这个的话，指令刚上传、影视还没起播，主循环就会把电视声当成下一句结算。
     private volatile boolean handling = false;
@@ -90,8 +100,21 @@ public class VoiceService extends Service {
     private volatile long quietUntil = 0;          // 播报期间不收音，避免把自己的声音当指令
     // 执行队列：影视操作串行跑。收音线程只负责录和上传，
     // 这样「推开影视最多等 7 秒」不会再冻住麦克风。
-    private static final java.util.concurrent.ExecutorService EXEC_QUEUE =
-            java.util.concurrent.Executors.newSingleThreadExecutor();
+    private static final java.util.concurrent.ThreadPoolExecutor EXEC_QUEUE =
+            new java.util.concurrent.ThreadPoolExecutor(1, 1, 0L,
+                    java.util.concurrent.TimeUnit.MILLISECONDS,
+                    new java.util.concurrent.LinkedBlockingQueue<Runnable>());
+    // 每次唤醒自增。正在执行/排队的操作发现变了就立刻放弃 ——
+    // 老人又喊了一声「小团小团」，说明他要重新说，前面的操作该丢掉。
+    static volatile int EPOCH = 0;
+
+    /** 丢掉还没开始的操作（新唤醒时调用）。 */
+    static void dropPendingOps() {
+        try {
+            EXEC_QUEUE.getQueue().clear();
+        } catch (Throwable ignored) {
+        }
+    }
     private android.media.MediaPlayer mp;
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
 
@@ -112,11 +135,37 @@ public class VoiceService extends Service {
             }
             wakeAt = 0;
             wakeWindow = WAKE_WINDOW_MS;
+            needAck = false;
             Overlay.dismiss();
             STATUS = "监听中（等唤醒词）";
             log("唤醒后没听到指令，已自动取消");
         }
     };
+
+    /**
+     * 只喊了唤醒词时的应答：等一小会儿，确认老人没有接着说话就回一声「我在」。
+     *
+     * 之前的做法是把这段静音上传给服务端，指望它返回 wake_only —— 但 ASR 对静音
+     * 会产生幻听（"来""还起"），服务端再拿去搜片，就成了「没找到还起」这种乱回复。
+     * 现在改成端上自己判断：这段音频里没听到有效人声，就不上传，直接本地应声。
+     */
+    private final Runnable ackTask = new Runnable() {
+        @Override
+        public void run() {
+            if (!needAck || !RUNNING) return;
+            if (System.currentTimeMillis() - wakeAt >= WAKE_WINDOW_MS) return;
+            if (capturing) return;           // 老人已经在说了，别插话
+            needAck = false;
+            log("只喊了唤醒词，本地应「我在」");
+            Overlay.show(VoiceService.this, "我在", "请说指令");
+            speak("我在");
+        }
+    };
+
+    private void armAck() {
+        ui.removeCallbacks(ackTask);
+        ui.postDelayed(ackTask, ACK_WAIT_MS);
+    }
 
     private void armWakeTimeout() {
         ui.removeCallbacks(wakeTimeout);
@@ -441,6 +490,7 @@ public class VoiceService extends Service {
         int silenceMs = 0;
         boolean active = false;
         boolean wokeThis = false;      // 本句是否由本地唤醒发起（决定要不要剥唤醒词）
+        boolean wokeJust = false;      // 刚命中唤醒词，还没开始收指令
         // 环境噪声分布：保留最近 40 帧的 RMS，用「中位数 + 3×MAD」定门限。
         // 用中位数而不是平均值，是因为老人说话/电视对白都是短促的，
         // 不会把中位数拉高；MAD 则自动反映"这个环境有多吵、波动多大"。
@@ -462,16 +512,17 @@ public class VoiceService extends Service {
                 sleep(20);
                 continue;
             }
-            // 正在播报：这段音频是我们自己的声音，不能当指令收（否则会自我唤醒）
-            if (System.currentTimeMillis() < quietUntil) {
-                if (active) {
-                    active = false;
-                    cur = null;
-                    speechMs = 0;
-                    silenceMs = 0;
-                    preLen = 0;
-                }
-                continue;
+            // 正在播报：这段音频是我们自己的声音，不能当指令收。
+            // 但唤醒检测绝不能停 —— 之前这里直接 continue，导致播报回应的那 2~4 秒里
+            // 喊「小团小团」完全没有反应，这是「经常喊了没反应」的主因。
+            boolean quiet = System.currentTimeMillis() < quietUntil;
+            if (quiet && active) {
+                active = false;
+                capturing = false;
+                cur = null;
+                speechMs = 0;
+                silenceMs = 0;
+                preLen = 0;
             }
             double rms = rms(buf, n);
             int chunkMs = (int) (n * 1000L / SR);
@@ -507,14 +558,18 @@ public class VoiceService extends Service {
                     log(String.format(java.util.Locale.US,
                             "听到唤醒词（噪声中位 %.3f 波动 %.3f 门限 %.3f 样本 %d）",
                             med, mad, wakeFloor, noiseCount));
-                    // 从唤醒这一刻开始收集，后面的指令跟着同一个包上传
-                    active = true;
+                    // 唤醒词本身常常是"连着指令一起说的"（小团小团看中央一台），
+                    // 但更常见的是只喊一声就等回应。这两种都得支持：
+                    // 这里先不开始录音，把这个「刚唤醒」标志立起来，
+                    // 后面的循环用 latency 判断——一旦听到明显高于噪声的人声才开始收集。
+                    wokeJust = true;
                     wokeThis = true;
-                    speechMs = 0;
-                    silenceMs = 0;
-                    cur = new ByteArrayOutputStream();
-                    cur.write(pcm, 0, pcm.length);
+                    needAck = true;
+                    armAck();
                     preLen = 0;
+                    // 新唤醒 = 新指令：把上一条还没做完的操作全部丢弃
+                    EPOCH++;
+                    dropPendingOps();
                     continue;
                 }
                 // 没命中：这段只是电视声/环境声，丢掉不攒
@@ -526,6 +581,7 @@ public class VoiceService extends Service {
             // 否则驱动影视那几秒里喊「小团小团」又变成没反应。
             if (handling) {
                 active = false;
+                capturing = false;
                 cur = null;
                 speechMs = 0;
                 silenceMs = 0;
@@ -535,10 +591,16 @@ public class VoiceService extends Service {
 
             if (!active) {
                 if (kwsOn) {
-                    if (listenNow && rms >= wakeFloor) {
-                        // 唤醒窗口内、且明显高于环境噪声：判定是老人在说话
+                    // 窗口内听到明显高于噪声的声音：老人开始说指令了。
+                    // wokeJust（刚喊完唤醒词）时不再往缓冲里塞唤醒词本身——
+                    // 那一段已被 KWS 确认，留着只会让 ASR 多识别一遍"小团小团"。
+                    if (!quiet && listenNow && rms >= wakeFloor) {
                         active = true;
+                        capturing = true;
+                        needAck = false;   // 老人说了话，一会由服务端给结果，不需要本地应声
+                        ui.removeCallbacks(ackTask);
                         wokeThis = true;
+                        wokeJust = false;
                         speechMs = chunkMs;
                         silenceMs = 0;
                         cur = new ByteArrayOutputStream();
@@ -578,22 +640,30 @@ public class VoiceService extends Service {
             // 中间有个停顿，620ms 就切断的话只能拿到唤醒词本身。
             int needSil = wokeThis ? SILENCE_AFTER_WAKE_MS : SILENCE_END_MS;
             int maxMs = wokeThis ? WAKE_MAX_RECORD_MS : MAX_RECORD_MS;
-            boolean done = (silenceMs >= needSil && (speechMs >= MIN_SPEECH_MS || wokeThis))
-                    || totalMs >= maxMs;
+            int minSpe = wokeThis ? MIN_SPEECH_AFTER_WAKE_MS : MIN_SPEECH_MS;
+            boolean done = (silenceMs >= needSil && speechMs >= minSpe) || totalMs >= maxMs;
             if (!done) continue;
 
             byte[] audioData = cur.toByteArray();
             cur = null;
-            boolean usable = speechMs >= MIN_SPEECH_MS || wokeThis;
+            // 只喊了唤醒词、没说话：这段音频里没有指令，上传只会得到幻听。
+            // 直接丢掉，让服务端那条「只喊唤醒词」的路径永远收不到噪声。
+            boolean usable = speechMs >= minSpe;
             boolean woke = wokeThis;
             active = false;
+            capturing = false;
             wokeThis = false;
+            wokeJust = false;
             speechMs = 0;
             silenceMs = 0;
             preLen = 0;
             STATUS = kwsOn ? "监听中（等唤醒词）" : "监听中";
 
-            if (!usable) continue;
+            if (!usable) {
+                // 没说出有效语音：如果刚刚才被唤醒，现在就该回一声「我在」
+                if (woke) needAck = true;
+                continue;
+            }
             if (System.currentTimeMillis() - lastFire < COOLDOWN_MS) continue;
             lastFire = System.currentTimeMillis();
 
@@ -723,17 +793,25 @@ public class VoiceService extends Service {
         wakeWindow = WAKE_WINDOW_MS;
         ui.removeCallbacks(wakeTimeout);
         Overlay.show(this, reply.isEmpty() ? text : reply, text);
+        // 「先回应，再执行」：立刻播报，别等端口探测/拉起影视那几秒才出声。
+        // 老人听到「换到CCTV-1」就知道听到了，而不是盯着没反应的屏幕等。
+        speak(reply.isEmpty() ? text : reply);
         // 执行阶段不再屏蔽收音：免唤醒窗口已经关掉了（wakeAt=0），
         // 这段时间只有重新喊「小团小团」才会再收话，不会再捡到电视声。
         handling = false;
         final Context ctx0 = this;
         final JSONObject jobj = j;
         final SharedPreferences sp0 = sp;
+        final int myEpoch = EPOCH;
         EXEC_QUEUE.submit(new Runnable() {
             @Override
             public void run() {
+                if (myEpoch != EPOCH) {
+                    log("新唤醒打断了上一条操作，跳过执行");
+                    return;
+                }
                 try {
-                    exec(ctx0, jobj, sp0);
+                    exec(ctx0, jobj, sp0, myEpoch, false);
                 } catch (Exception e) {
                     log("执行失败: " + e);
                 }
@@ -758,6 +836,15 @@ public class VoiceService extends Service {
      * 以后加台、换源、改说法，只改服务端 rules.json，APK 不用重装。
      */
     static void exec(Context ctx, JSONObject j, SharedPreferences p) throws Exception {
+        exec(ctx, j, p, EPOCH, true);   // 测试按钮：没在 handle 里先播过，结尾补播
+    }
+
+    /**
+     * @param myEpoch 发起时的代次；执行途中若 EPOCH 变了（老人又喊了一声），
+     *                立刻放弃剩下的步骤 —— 老人的新话优先。
+     */
+    static void exec(Context ctx, JSONObject j, SharedPreferences p, int myEpoch,
+                     boolean speakAtEnd) throws Exception {
         String reply = j.optString("reply", "");
         JSONArray steps = j.optJSONArray("steps");
         if (steps == null || steps.length() == 0) {
@@ -792,6 +879,10 @@ public class VoiceService extends Service {
             bringFront(ctx);
             launched = true;
             for (int i = 0; i < 14 && port <= 0; i++) {
+                if (myEpoch != EPOCH) {
+                    log("等影视时被新唤醒打断");
+                    return;
+                }
                 sleep(500);
                 // 必须 force：刚扫过没找到会被缓存 20 秒，不强制就永远等不到
                 port = port(ctx, p, true);
@@ -808,6 +899,10 @@ public class VoiceService extends Service {
         // 亮屏/解锁与"把影视带到前面"合并成一次中继，避免两次启动互相打断
         if (wakeNeeded) wakeScreen(ctx, !onlyHome);
         for (int i = 0; i < steps.length(); i++) {
+            if (myEpoch != EPOCH) {
+                log("步骤被新唤醒打断（第 " + (i + 1) + " 步）");
+                return;
+            }
             JSONObject st = steps.optJSONObject(i);
             if (st == null) continue;
             String op = st.optString("op", "none");
@@ -858,7 +953,8 @@ public class VoiceService extends Service {
             long wait = st.optLong("wait", 0);
             if (wait > 0 && i < steps.length() - 1) sleep(wait);
         }
-        if (ctx instanceof VoiceService) ((VoiceService) ctx).speak(reply);
+        // handle() 里已经在执行前播过了（先回应再执行）；只有测试按钮走这里补播。
+        if (speakAtEnd && ctx instanceof VoiceService) ((VoiceService) ctx).speak(reply);
     }
 
     /**
