@@ -1,8 +1,16 @@
 package com.family.voiceremote;
 
 import android.accessibilityservice.AccessibilityService;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.ResolveInfo;
 import android.view.accessibility.AccessibilityEvent;
+
+import java.util.HashSet;
+import java.util.Set;
 
 /**
  * 无障碍守护：系统绑定的服务，用来在「一键清理」把语音服务杀掉之后把它拉回来。
@@ -13,6 +21,11 @@ import android.view.accessibility.AccessibilityEvent;
  * 进程被杀后系统会自动重新绑定服务，onServiceConnected 一回调，就顺手把语音服务拉起来。
  * 这是该类设备上不 root 也能做到「清理后自动恢复」的少数几条路之一。
  *
+ * 另外它还负责「解锁到桌面」这个信号：
+ *   - 动态监听 ACTION_USER_PRESENT（解锁）/ ACTION_SCREEN_ON（亮屏）→ 立刻拉起；
+ *   - 窗口切换到桌面（Launcher）时立刻检查（不再等 20 秒限流）。
+ * 这样即使没把本应用设成桌面，解锁到小度桌面那一刻也会把服务拉起来。
+ *
  * 只监听窗口切换事件、不读屏幕内容（canRetrieveWindowContent=false），
  * 不做任何点击、不干扰老人正常使用；没开这个开关时整个 App 照常工作，只是少了这条复活路径。
  */
@@ -20,6 +33,12 @@ public class GuardService extends AccessibilityService {
 
     private static volatile long lastCheck = 0;
     private static volatile GuardService INSTANCE;
+
+    /** 桌面（HOME）包名缓存：用来识别「解锁后回到桌面」这个事件。 */
+    private static volatile Set<String> homePkgs;
+    private static volatile long homePkgsAt = 0;
+
+    private BroadcastReceiver unlockRx;
 
     @Override
     protected void onServiceConnected() {
@@ -39,17 +58,81 @@ public class GuardService extends AccessibilityService {
             setServiceInfo(info);
         } catch (Throwable ignored) {
         }
+        registerUnlock();
         VoiceService.log("无障碍守护已连接");
         check("连接");
     }
 
+    /**
+     * 动态注册「解锁 / 亮屏」广播。
+     * 这两个广播在 Android 8.0+ 不能静态注册（不在隐式广播豁免清单里），
+     * 但无障碍服务被系统绑着、进程是活的，动态注册就能收到。
+     */
+    private void registerUnlock() {
+        try {
+            if (unlockRx != null) return;
+            unlockRx = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    String a = intent == null ? null : intent.getAction();
+                    VoiceService.log("守护收到 " + a);
+                    lastCheck = 0;
+                    check("解锁/亮屏");
+                }
+            };
+            IntentFilter f = new IntentFilter();
+            f.addAction(Intent.ACTION_USER_PRESENT);
+            f.addAction(Intent.ACTION_SCREEN_ON);
+            registerReceiver(unlockRx, f);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void unregisterUnlock() {
+        try {
+            if (unlockRx != null) {
+                unregisterReceiver(unlockRx);
+                unlockRx = null;
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        // 窗口切换很频繁，限流：最多 20 秒看一次
+        if (event == null) return;
         long now = System.currentTimeMillis();
+        // 桌面窗口出现 = 解锁完成 / 按了主页键：这是「解锁到桌面」最准的信号，立刻检查
+        if (isHomePackage(event.getPackageName())) {
+            if (now - lastCheck < 1000) return;
+            lastCheck = now;
+            check("回到桌面");
+            return;
+        }
+        // 其它窗口切换很频繁，限流：最多 20 秒看一次
         if (now - lastCheck < 20000) return;
         lastCheck = now;
         check("窗口切换");
+    }
+
+    private boolean isHomePackage(CharSequence pkg) {
+        if (pkg == null) return false;
+        String p = pkg.toString();
+        long now = System.currentTimeMillis();
+        if (homePkgs == null || now - homePkgsAt > 60000) {
+            try {
+                Set<String> s = new HashSet<>();
+                Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
+                for (ResolveInfo ri : getPackageManager().queryIntentActivities(i, 0)) {
+                    if (ri != null && ri.activityInfo != null) s.add(ri.activityInfo.packageName);
+                }
+                homePkgs = s;
+                homePkgsAt = now;
+            } catch (Throwable ignored) {
+            }
+        }
+        Set<String> s = homePkgs;
+        return s != null && s.contains(p);
     }
 
     private void check(String why) {
@@ -71,7 +154,14 @@ public class GuardService extends AccessibilityService {
     @Override
     public boolean onUnbind(android.content.Intent intent) {
         INSTANCE = null;
+        unregisterUnlock();
         return super.onUnbind(intent);
+    }
+
+    @Override
+    public void onDestroy() {
+        unregisterUnlock();
+        super.onDestroy();
     }
 
     /** 是否已被系统启用（读设置项，任何应用都可读）。 */
