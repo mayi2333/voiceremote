@@ -2,7 +2,15 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.family.voiceremote">
 
-    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
+    <!--
+        targetSdk 特意保持 25（而不是 34）：
+        1) Android 8.0 起「禁止 Manifest 静态注册隐式广播」只约束 targetSdk>=26 的应用；
+           定在 25 就能静态注册 ACTION_USER_PRESENT（解锁）、ACTION_SCREEN_ON（亮屏），
+           解锁瞬间系统直接把进程拉起来 —— 这是「解锁到桌面后一定能唤醒」最可靠的保证。
+        2) targetSdk<26 时后台 startService 也不受 Android 8.0 后台服务限制。
+        本机是 Android 9，这些行为都按 targetSdk 判定，因此这条路线成立。
+    -->
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="25" />
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -39,6 +47,27 @@
             </intent-filter>
         </activity>
 
+        <!-- 小团桌面：可选把本应用设为系统桌面（Launcher）。
+             默认 enabled=false —— 不参与 HOME 解析，避免老人按主页时弹出「选择桌面」；
+             只有在 App 里点了「小团桌面」后才会由代码启用。
+             设为默认桌面后，解锁 / 开机 / 按主页键系统都会启动它，
+             onResume 里拉起语音服务 —— 连 force-stop 都能救回来。 -->
+        <activity
+            android:name=".HomeActivity"
+            android:exported="true"
+            android:enabled="false"
+            android:launchMode="singleTask"
+            android:stateNotNeeded="true"
+            android:excludeFromRecents="true"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.HOME" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
         <service
             android:name=".VoiceService"
             android:exported="false"
@@ -72,6 +101,21 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/accessibility_service_config" />
         </service>
+
+        <!-- 解锁即醒：最关键的一条恢复路径。
+             targetSdk=25 时 ACTION_USER_PRESENT 可以静态注册（该限制只约束 targetSdk>=26），
+             解锁瞬间系统就会拉起本进程 —— 不依赖常驻、不依赖闹钟。
+
+             注意：SCREEN_ON/SCREEN_OFF 在 AOSP 里带 FLAG_RECEIVER_REGISTERED_ONLY，
+             静态注册永远收不到，所以不写在这里；亮屏事件由 GuardService 动态注册兜底。 -->
+        <receiver
+            android:name=".UnlockReceiver"
+            android:exported="true"
+            android:enabled="true">
+            <intent-filter>
+                <action android:name="android.intent.action.USER_PRESENT" />
+            </intent-filter>
+        </receiver>
 
         <receiver
             android:name=".BootReceiver"
