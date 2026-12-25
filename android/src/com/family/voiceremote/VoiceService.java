@@ -100,6 +100,15 @@ public class VoiceService extends Service {
 
     /** 拉起语音服务（看门狗 / 开机 / 解锁 / 回到前台 / 各类守护服务共用）。 */
     static void kick(Context ctx) {
+        kick(ctx, "");
+    }
+
+    /**
+     * 带来源的拉起：日志里记下是谁叫的（解锁/看门狗/通知守护/无障碍/定时任务/开机/前台），
+     * 清完后台看日志就能一眼知道是哪条路径把人拉起来的。
+     */
+    static void kick(Context ctx, String from) {
+        if (from != null && !from.isEmpty()) log("【" + from + "】拉起语音服务");
         Context app = ctx.getApplicationContext();
         // targetSdk < 26 时，后台 startService 不受 Android 8.0 后台服务限制，
         // 这是最稳的一条（没有 startForegroundService 的 5 秒死线）。
@@ -385,26 +394,7 @@ public class VoiceService extends Service {
         } catch (Throwable t) {
             sb.append(" alive=?");
         }
-        // 是否已经把本应用设成默认桌面：设为桌面后「解锁到桌面」就是最可靠的拉起时机
-        try {
-            sb.append(" home=").append(isOurHome(c));
-        } catch (Throwable t) {
-            sb.append(" home=?");
-        }
         return sb.toString();
-    }
-
-    /** 当前默认桌面是不是本应用。 */
-    static boolean isOurHome(Context c) {
-        try {
-            Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
-            android.content.pm.ResolveInfo ri = c.getPackageManager()
-                    .resolveActivity(i, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY);
-            return ri != null && ri.activityInfo != null
-                    && c.getPackageName().equals(ri.activityInfo.packageName);
-        } catch (Throwable t) {
-            return false;
-        }
     }
 
     /** JobScheduler 里我们的周期任务还在不在、周期对不对。 */
