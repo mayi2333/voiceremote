@@ -142,7 +142,7 @@ public class GuardService extends AccessibilityService {
             if (!sp.getBoolean("autostart", true)) return;
             if (VoiceService.alive()) return;
             VoiceService.log("无障碍守护（" + why + "）：服务不在了，拉起来");
-            VoiceService.kick(getApplicationContext());
+            VoiceService.kick(getApplicationContext(), "无障碍守护(" + why + ")");
         } catch (Throwable ignored) {
         }
     }
