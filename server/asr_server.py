@@ -1039,6 +1039,105 @@ TVBOX_JSON = {
 }
 
 
+# ---------------------------------------------------------------- 下载页
+# 安装包放在 DATA_DIR/apps/，浏览器打开 http://<服务端IP>:3070/ 就能点着下载。
+APK_DIR = os.path.join(DATA_DIR, "apps")
+APK_MIME = "application/vnd.android.package-archive"
+
+APP_META = [
+    ("voiceremote.apk", "语音遥控", "装好点开，按提示完成授权"),
+    ("fongmi.apk", "影视", "装好点开，填配置地址"),
+]
+APP_EXTRA = [
+    ("fongmi-tv.apk", "影视（电视版）", "习惯用遥控器时选这个"),
+]
+
+
+def apk_html(host):
+    def card(fn, title, desc):
+        path = os.path.join(APK_DIR, fn)
+        if not os.path.isfile(path):
+            return ""
+        mb = "%.1f MB" % (os.path.getsize(path) / 1048576.0)
+        # 卡片本身不可点，只有「下载」按钮触发，避免误触
+        return (
+            '<div class="card">'
+            f'<div class="info"><div class="t">{title}</div>'
+            f'<div class="d">{desc} · {mb}</div></div>'
+            f'<a class="b" href="/dl/{fn}">下载</a>'
+            '</div>'
+        )
+
+    main = "".join(card(*m) for m in APP_META)
+    extra = "".join(card(*m) for m in APP_EXTRA)
+    if not main and not extra:
+        main = '<p class="tip">服务端还没放安装包。</p>'
+    extra_block = ('<p class="more">备用版本</p>' + extra) if extra else ""
+    cfg_url = "http://%s/tvbox.json" % host
+    page = r"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>安装包下载</title>
+<style>
+*{box-sizing:border-box}
+body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;margin:0;background:#f5f6f8;color:#111}
+.wrap{max-width:680px;margin:0 auto;padding:26px 16px 44px}
+h1{font-size:24px;margin:6px 0}
+p.sub{color:#666;font-size:15px;margin:0 0 20px}
+.card{display:flex;align-items:center;background:#fff;border-radius:16px;padding:18px 20px;margin-bottom:14px;box-shadow:0 1px 5px rgba(0,0,0,.08)}
+.card .info{flex:1;min-width:0;padding-right:12px}
+.card .t{font-size:21px;font-weight:600}
+.card .d{font-size:14px;color:#666;margin-top:6px;line-height:1.5}
+a.b{flex:none;background:#1677ff;color:#fff;border-radius:12px;padding:14px 26px;font-size:18px;text-decoration:none}
+a.b:active{background:#0958d9}
+.cfg{background:#fff;border-radius:16px;padding:18px 20px;margin-top:24px;box-shadow:0 1px 5px rgba(0,0,0,.08)}
+.cfg .t{font-size:17px;font-weight:600}
+.cfg .hint{font-size:14px;color:#666;margin-top:8px;line-height:1.7}
+.row{display:flex;align-items:center;margin-top:12px}
+code{flex:1;min-width:0;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:14px;background:#f2f4f7;border-radius:10px;padding:12px;word-break:break-all;user-select:all;-webkit-user-select:all}
+button.copy{flex:none;margin-left:10px;background:#eef3ff;color:#1677ff;border:0;border-radius:10px;padding:12px 18px;font-size:15px}
+button.copy:active{background:#dbe7ff}
+p.more{font-size:15px;color:#666;margin:24px 0 10px}
+p.tip{font-size:14px;color:#888;line-height:1.8;margin-top:22px}
+</style></head><body><div class="wrap">
+<h1>安装包下载</h1>
+<p class="sub">点右边的「下载」，下完点开安装</p>
+__MAIN__
+__EXTRA__
+<div class="cfg">
+<div class="t">影视配置地址</div>
+<div class="hint">语音点播不用填这一项，每次都会自动带上。只有你想手动打开影视自己翻的时候，才需要填一次。</div>
+<div class="row">
+<code id="cfgurl">__CFGURL__</code>
+<button class="copy" type="button" onclick="copyCfg(this)">复制</button>
+</div>
+</div>
+<p class="tip">装的时候如果提示“禁止安装未知应用”，在弹出的设置里允许一次。</p>
+</div>
+<script>
+function copyCfg(btn){
+  var el=document.getElementById('cfgurl');
+  var t=(el.textContent||el.innerText||'').replace(/\s+/g,'');
+  var ok=function(){btn.textContent='已复制';setTimeout(function(){btn.textContent='复制';},1600);};
+  var fb=function(){
+    var ta=document.createElement('textarea');
+    ta.value=t;ta.setAttribute('readonly','');
+    ta.style.position='fixed';ta.style.top='-9999px';
+    document.body.appendChild(ta);ta.select();
+    try{ta.setSelectionRange(0,t.length);document.execCommand('copy');ok();}
+    catch(e){alert('请长按地址手动复制');}
+    document.body.removeChild(ta);
+  };
+  if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(ok).catch(fb);}
+  else{fb();}
+}
+</script>
+</body></html>"""
+    return (page.replace("__MAIN__", main)
+                .replace("__EXTRA__", extra_block)
+                .replace("__CFGURL__", cfg_url))
+
+
 # ---------------------------------------------------------------- HTTP
 class H(BaseHTTPRequestHandler):
     server_version = "VoiceRemote/1.1"
@@ -1073,6 +1172,63 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_apk(self, name):
+        """下载安装包：只允许 apps 目录里的 .apk，防止路径穿越。"""
+        fn = os.path.basename(urllib.parse.unquote(name or ""))
+        if not fn.endswith(".apk"):
+            return self._send({"err": "not found"}, 404)
+        path = os.path.join(APK_DIR, fn)
+        if not os.path.isfile(path):
+            return self._send({"err": "not found"}, 404)
+        try:
+            size = os.path.getsize(path)
+            self.send_response(200)
+            self.send_header("Content-Type", APK_MIME)
+            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Disposition",
+                             'attachment; filename="%s"' % fn)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            with open(path, "rb") as f:
+                while True:
+                    b = f.read(256 * 1024)
+                    if not b:
+                        break
+                    self.wfile.write(b)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:  # noqa: BLE001
+            print("[dl] err %r" % (e,), flush=True)
+
+    def do_HEAD(self):  # noqa: N802
+        """有些下载器/浏览器会先探 HEAD，必须回同样的头，否则会以为下载失败。"""
+        u = urlparse(self.path)
+        host = self.headers.get("Host") or "127.0.0.1:%d" % PORT
+        if u.path in ("/", "/index.html"):
+            body = apk_html(host).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            return
+        if u.path.startswith("/dl/"):
+            fn = os.path.basename(urllib.parse.unquote(u.path[4:] or ""))
+            path = os.path.join(APK_DIR, fn)
+            if not fn.endswith(".apk") or not os.path.isfile(path):
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", APK_MIME)
+            self.send_header("Content-Length", str(os.path.getsize(path)))
+            self.send_header("Content-Disposition", 'attachment; filename="%s"' % fn)
+            self.end_headers()
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_OPTIONS(self):  # noqa: N802
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -1083,7 +1239,11 @@ class H(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         q = parse_qs(u.query)
         host = self.headers.get("Host") or "127.0.0.1:%d" % PORT
-        if u.path in ("/health", "/"):
+        if u.path in ("/", "/index.html"):
+            return self._send(apk_html(host), ctype="text/html; charset=utf-8")
+        if u.path.startswith("/dl/"):
+            return self._send_apk(u.path[4:])
+        if u.path in ("/health",):
             return self._send({"ok": True, "asr": _asr_ready, "model": LLM_MODEL,
                                "llm": bool(LLM_KEY), "channels": len(_channels["list"]),
                                "live": _live_state.get("name"),
