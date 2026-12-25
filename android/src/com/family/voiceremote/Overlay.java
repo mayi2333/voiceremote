@@ -22,7 +22,7 @@ import android.widget.TextView;
  * 对话层：像小度那样在屏幕底部弹一个卡片，显示「听到了什么 / 正在做什么」。
  *
  * 形象刻意和小度区分：小度是蓝色光球，我们是暖橙色圆标 +「团」字。
- * 3.6 秒后自动淡出，不抢焦点、不挡操作。
+ * 处理中会显示跳动的省略号（thinking），让老人知道「听到了、正在办」。
  */
 final class Overlay {
 
@@ -31,13 +31,28 @@ final class Overlay {
     private static TextView avatar;
     private static TextView mainText;
     private static TextView subText;
+    private static TextView dots;
     private static final Handler ui = new Handler(Looper.getMainLooper());
     private static final long HIDE_MS = 3600;
+    private static final String[] FRAMES = {"·", "··", "···"};
+    private static boolean thinking = false;
+    private static int frame = 0;
 
     private static final Runnable hideTask = new Runnable() {
         @Override
         public void run() {
             dismiss();
+        }
+    };
+
+    /** 处理中的跳动省略号：一眼能看出「在办，不是没听到」。 */
+    private static final Runnable dotTask = new Runnable() {
+        @Override
+        public void run() {
+            if (!thinking || dots == null) return;
+            frame = (frame + 1) % FRAMES.length;
+            dots.setText(FRAMES[frame]);
+            ui.postDelayed(this, 300);
         }
     };
 
@@ -54,7 +69,21 @@ final class Overlay {
         }
     }
 
+    /** 普通播报：显示结果，若干秒后自动收起。 */
     static void show(Context ctx, final String main, final String sub) {
+        render(ctx, main, sub, false);
+    }
+
+    /**
+     * 唤醒即弹：主文案「我在」+ 跳动省略号，表示正在听 / 正在办。
+     * 不等云端结果，先把「听到了」这件事告诉老人。
+     */
+    static void wake(Context ctx) {
+        render(ctx, "我在", "正在听", true);
+    }
+
+    private static void render(final Context ctx, final String main, final String sub,
+                               final boolean pending) {
         if (!canDraw(ctx)) return;
         final Context app = ctx.getApplicationContext();
         ui.post(new Runnable() {
@@ -62,16 +91,30 @@ final class Overlay {
             public void run() {
                 try {
                     build(app);
+                    if (mainText == null) return;
                     mainText.setText(main == null ? "" : main);
                     boolean hasSub = sub != null && !sub.isEmpty();
                     subText.setText(hasSub ? sub : "");
                     subText.setVisibility(hasSub ? View.VISIBLE : View.GONE);
+
+                    thinking = pending;
+                    ui.removeCallbacks(dotTask);
+                    if (pending) {
+                        frame = 0;
+                        dots.setText(FRAMES[0]);
+                        dots.setVisibility(View.VISIBLE);
+                        ui.postDelayed(dotTask, 300);
+                    } else if (dots != null) {
+                        dots.setVisibility(View.GONE);
+                    }
+
                     if (card.getVisibility() != View.VISIBLE) {
                         card.setVisibility(View.VISIBLE);
                         playIn();
                     }
                     ui.removeCallbacks(hideTask);
-                    ui.postDelayed(hideTask, HIDE_MS);
+                    // 处理中不自动消失；出结果后再计时
+                    if (!pending) ui.postDelayed(hideTask, HIDE_MS);
                 } catch (Exception ignored) {
                     // 权限被撤、系统限制等情况静默失败
                 }
@@ -79,15 +122,16 @@ final class Overlay {
         });
     }
 
-    /** 只把卡片收起来，不动内容（唤醒超时、说“没事了”时用）。 */
+    /** 只把卡片收起来（唤醒超时、说「没事了」时用）。 */
     static void dismiss() {
         ui.post(new Runnable() {
             @Override
             public void run() {
                 try {
-                    if (card != null && card.getVisibility() == View.VISIBLE) {
-                        card.setVisibility(View.GONE);
-                    }
+                    thinking = false;
+                    ui.removeCallbacks(dotTask);
+                    ui.removeCallbacks(hideTask);
+                    if (card != null) card.setVisibility(View.GONE);
                 } catch (Exception ignored) {
                 }
             }
@@ -133,13 +177,29 @@ final class Overlay {
         name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         col.addView(name);
 
+        LinearLayout line = new LinearLayout(app);
+        line.setOrientation(LinearLayout.HORIZONTAL);
+        line.setGravity(Gravity.CENTER_VERTICAL);
+
         mainText = new TextView(app);
         mainText.setTextColor(Color.WHITE);
         mainText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21);
+        line.addView(mainText);
+
+        dots = new TextView(app);
+        dots.setText(FRAMES[0]);
+        dots.setTextColor(0xFFB0BEC5);
+        dots.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21);
+        dots.setVisibility(View.GONE);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        dlp.leftMargin = (int) (4 * d);
+        line.addView(dots, dlp);
+
         LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         mlp.topMargin = (int) (3 * d);
-        col.addView(mainText, mlp);
+        col.addView(line, mlp);
 
         subText = new TextView(app);
         subText.setTextColor(0xFFAEB6BF);
