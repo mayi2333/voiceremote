@@ -159,6 +159,14 @@ _CCTV_RE = re.compile(r"(?:中央|央视|cctv)[\s\-]*([一二三四五六七八�
 _EP_RE = re.compile(r"第?([一二三四五六七八九十0-9]{1,3})[集话期]")
 
 
+_LIVE_WORDS = ("电视", "直播", "电视台", "央视", "中央台", "卫视", "频道")
+
+
+def looks_live(tgt):
+    """判断“看XX”里的 XX 是不是在说直播，而不是片名。"""
+    return any(w in tgt for w in _LIVE_WORDS) or tgt.endswith("台")
+
+
 def parse_channel(text):
     t = clean_text(text).lower()
     m = _CCTV_RE.search(t)
@@ -246,6 +254,107 @@ def llm_intent(text, ctx=None):
         return None
 
 
+# ---------------------------------------------------------------- 多轮澄清
+# 意图不明确时（片名像好几部、或只知道大概），先反问一句，再按老人的回答落定。
+# 记忆按设备保存，25 秒内有效；回答可以是“第二个”“后面那个”“就是它”，
+# 拿不准时交给大模型在候选项里挑。
+_pending = {}
+PENDING_TTL = 25.0
+_ORD_NUM = {"一": 0, "1": 0, "二": 1, "2": 1, "两": 1, "三": 2, "3": 2}
+# 只认“整句就是在挑第几个”，避免“看中央一台”里的“一”被当成选项序号
+_SHORT_ORD = re.compile(
+    r"^(?:就|选|看|要|是|就要|就选|就要第|就看)?第?([一二三两123])(?:个|部|台|集|条)?(?:吧|呢|啊)?$")
+_DENY_RE = re.compile(r"^(不是|不对|不要|不看|错了|都不|算了|不用|取消|换一个|换一部|不要这个|没对)")
+_YES_RE = re.compile(r"^(对|是|是的|好啊|好|行|嗯|可以|要得|就这个|就是这个|没错|中)")
+
+
+def _pending_set(client, options, kind, ep=0):
+    if not client:
+        return
+    _pending[client] = {
+        "options": [{"title": o["item"]["title"], "item": o["item"]} for o in options],
+        "kind": kind, "ep": ep, "ts": time.time()}
+
+
+def _pending_get(client):
+    p = _pending.get(client) if client else None
+    if not p:
+        return None
+    if time.time() - p["ts"] > PENDING_TTL:
+        _pending.pop(client, None)
+        return None
+    return p
+
+
+def _pick_option(text, titles):
+    """判断老人这句话是“选第几个 / 是 / 不是 / 直接说片名”。返回 (kind, index)。"""
+    t = clean_text(text)
+    if not t:
+        return "none", -1
+    if _DENY_RE.match(t):
+        return "deny", -1
+    m = _SHORT_ORD.match(t)
+    if m:
+        i = _ORD_NUM.get(m.group(1), -1)
+        return ("pick", i) if 0 <= i < len(titles) else ("none", -1)
+    if len(t) <= 6 and _YES_RE.match(t):
+        return "yes", 0
+    best, bi, bs = "pick", -1, 0.0
+    for i, title in enumerate(titles):
+        ct = clean_text(title)
+        c = max(sim(t, ct), sim(fuzzy_py(t), fuzzy_py(ct)))
+        if ct and (ct in t or t in ct):
+            c = max(c, 0.92)
+        if c > bs:
+            best, bi, bs = "pick", i, c
+    if bs >= 0.55:
+        return best, bi
+    # 不是回答，而是新指令（“看中央一台”）时不能硬选一项
+    if parse_channel(t) or len(t) > 12:
+        return "none", -1
+    # 回答太口语（“那个讲农村的”）：让模型在候选项里挑
+    li = llm_choose(t, titles)
+    if li >= 0:
+        return "pick", li
+    return "none", -1
+
+
+def llm_choose(text, titles):
+    """回答太口语（“那个讲农村的”）时，让模型在候选项里指一个。"""
+    if not LLM_KEY or not titles:
+        return -1
+    opts = "；".join("%d.%s" % (i + 1, t) for i, t in enumerate(titles))
+    sys_p = ("用户在回答电视遥控的追问。候选节目：" + opts +
+             "。只输出JSON：{\"pick\":序号}，序号从1开始；完全对不上就输出{\"pick\":0}。不要解释。")
+    body = json.dumps({"model": LLM_MODEL, "temperature": 0, "max_tokens": 24,
+                       "messages": [{"role": "system", "content": sys_p},
+                                    {"role": "user", "content": text}]}).encode()
+    req = urllib.request.Request(
+        LLM_BASE + "/chat/completions", data=body,
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + LLM_KEY})
+    try:
+        with urllib.request.urlopen(req, timeout=6) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+        c = data["choices"][0]["message"]["content"]
+        m = re.search(r"\{\s*\"pick\"\s*:\s*(\d+)\s*\}", c)
+        if not m:
+            m = re.search(r"\d+", c)
+            return (int(m.group(0)) - 1) if m else -1
+        i = int(m.group(1)) - 1
+        return i if 0 <= i < len(titles) else -1
+    except Exception as e:  # noqa: BLE001
+        print("[llm] choose err %r" % (e,), flush=True)
+        return -1
+
+
+def _play_result(got):
+    return {"action": "search_vod", "resolved": True, "url": got["url"], "title": got["title"],
+            "word": got["title"], "site": got["api"], "vod_id": got.get("vod_id", ""),
+            "flag": got.get("flag", ""), "ep_label": got["ep_label"],
+            "ep_index": got["ep_index"], "ep_total": got["ep_total"],
+            "direct": got["direct"], "reply": "放" + got["title"] + got["ep_label"]}
+
+
 def intent(text, ctx=None, client=None, skip_wake=False):
     if skip_wake:
         # 端上 KWS 已确认唤醒，音频里本来就听不到唤醒词，不能再要求前缀
@@ -256,6 +365,10 @@ def intent(text, ctx=None, client=None, skip_wake=False):
                     "reply": rules.wake_ack() or rules.reply("wake_only"),
                     "via": "wake", "conf": 1.0, "woke": True}
         woke, just = True, False
+        # KWS 命中时整段音频都在，ASR 结果里可能带“小团小团”，必须剥掉才能拿到片名
+        stripped = rules.strip_wake(raw, None)[0]
+        if stripped and stripped != raw:
+            raw = stripped
     else:
         raw, woke, just = rules.strip_wake(clean_text(text), client)
     if not woke:
@@ -272,6 +385,36 @@ def intent(text, ctx=None, client=None, skip_wake=False):
         return {"action": "none", "target": "", "reply": rules.reply("asr_empty"),
                 "via": "empty", "conf": 0.0, "woke": True}
 
+    # 多轮澄清：上一轮刚问过“是哪一个”，这句话就是回答
+    p = _pending_get(client)
+    if p and raw:
+        # 老人重新喊了唤醒词时，回答里会带着“小团小团”，先剥掉
+        ans = rules.strip_wake(raw, None)[0] or raw
+        # “声音大点”“换台”这类明确指令是新指令，不能当成选项回答
+        upy2 = fuzzy_py(ans)
+        cmd_conf = 0.0
+        for _, phrase in rules.command_phrases():
+            cmd_conf = max(cmd_conf, sim(upy2, fuzzy_py(phrase)))
+        is_new_cmd = cmd_conf >= 0.7 or bool(parse_channel(ans))
+        kind, idx = ("none", -1) if is_new_cmd else _pick_option(
+            ans, [o["title"] for o in p["options"]])
+        if kind in ("pick", "yes"):
+            _pending.pop(client, None)
+            item = p["options"][idx if kind == "pick" else 0]["item"]
+            got = _materialize(item, p.get("ep") or 0)
+            if got:
+                save_last_watch(got)
+                out = _play_result(got)
+                out.update({"via": "clarify", "conf": 1.0, "woke": True})
+                return out
+        elif kind == "deny":
+            _pending.pop(client, None)
+            return {"action": "dismiss", "target": "", "reply": "好，你再说看哪个",
+                    "via": "clarify-deny", "conf": 1.0, "woke": True}
+        else:
+            # 回答不像选项：当成新指令继续往下判
+            _pending.pop(client, None)
+
     raw = rules.channel_alias(raw)
 
     ch = parse_channel(raw)
@@ -284,6 +427,16 @@ def intent(text, ctx=None, client=None, skip_wake=False):
         c = sim(upy, fuzzy_py(phrase))
         if c > best_conf:
             best, best_conf = action, c
+
+    # “看/放/播 + 片名”要先于模糊指令匹配：
+    # “看亮剑”对“看电视”有 0.70，会被误判成开直播；“看父母爱情”对“回去”也有 0.56。
+    # 只有指令本身几乎完全命中（“继续播放”“换台”=1.00）时才让指令优先。
+    tgt = strip_lead(raw)
+    wants = re.search(r"看|放|播|搜|找|来", raw)
+    if tgt and len(tgt) >= 2 and wants and best_conf < 0.95 and not looks_live(tgt):
+        return {"action": "search_vod", "target": tgt, "ep": parse_episode(raw),
+                "reply": "找" + tgt, "via": "rule", "conf": 0.7}
+
     if best and best_conf >= 0.66:
         if best in AMBIGUOUS and ctx is not None:
             # 有歧义：交给模型看"电视当前状态"再判（play 还是 resume_last）
@@ -299,6 +452,14 @@ def intent(text, ctx=None, client=None, skip_wake=False):
         return {"action": "search_vod", "target": tgt, "ep": parse_episode(raw),
                 "reply": "找" + tgt, "via": "rule", "conf": 0.7}
 
+    # 只报了个片名（没有“看/放/播”），也不像任何指令：直接当搜索词。
+    # 这类短句容易模糊命中“返回/暂停”（如“父母爱情”对“回去”有 0.57），
+    # 也会被模型误当成“继续上次看的”，所以要在模型之前拦下来。
+    if 2 <= len(raw) <= 8 and best_conf < 0.85 \
+            and not re.search(r"那个|这个|东西|什么|咋|怎么|啥|声音|大点|小点|停|继续|换|台|主页|桌面|退出|没事|算了", raw):
+        return {"action": "search_vod", "target": raw, "ep": parse_episode(raw),
+                "reply": "找" + raw, "via": "title", "conf": 0.6}
+
     r = llm_intent(raw, ctx)
     if r and r["action"] != "none":
         return {"action": r["action"], "target": r["target"], "ep": parse_episode(raw),
@@ -307,6 +468,14 @@ def intent(text, ctx=None, client=None, skip_wake=False):
     if best and best_conf >= 0.5:
         return {"action": best, "target": "", "reply": rules.reply(best),
                 "via": "rule-low", "conf": round(best_conf, 2)}
+    if len(raw) >= 3:
+        # 完全没听懂：正在放电视时保持安静（多半是电视里的声音），
+        # 没在放或暂停着才反问一句，引导老人说清楚
+        np_ = (ctx or {}).get("now_playing") or {}
+        playing = bool(np_.get("title")) and not np_.get("paused")
+        if not playing:
+            return {"action": "clarify", "target": "", "reply": rules.reply("guide"),
+                    "via": "guide", "conf": round(best_conf, 2)}
     return {"action": "none", "target": "", "reply": "", "via": "none", "conf": round(best_conf, 2)}
 
 
@@ -476,10 +645,11 @@ def _episodes(play):
     return ep_list
 
 
-def search_vod(kw, ep=0):
+def search_vod_candidates(kw, limit=4):
+    """返回若干候选（按相似度降序），供"到底是哪一部"的多轮澄清使用。"""
     kw = (kw or "").strip()
     if not kw:
-        return None
+        return []
     with ThreadPoolExecutor(max_workers=len(VOD_APIS)) as ex:
         futs = [ex.submit(_api_search, n, b, kw) for n, b in VOD_APIS]
         results = []
@@ -489,21 +659,37 @@ def search_vod(kw, ep=0):
             except Exception:  # noqa: BLE001
                 pass
     if not results:
-        return None
+        return []
     kwpy = fuzzy_py(kw)
-    best, score = None, 0.0
+    scored = []
     for it in results:
         t = clean_text(it["title"])
+        if not t:
+            continue
         c = sim(kw, t)
         if c < 0.9:
             c = max(c, sim(kwpy, fuzzy_py(t)))
         if kw in t:
             c = max(c, 0.86)
-        if c > score:
-            best, score = it, c
-    if not best or score < 0.6:
-        return None
-    eps = _episodes(best["play"])
+        scored.append((c, it))
+    scored.sort(key=lambda x: -x[0])
+    seen, out = set(), []
+    for c, it in scored:
+        if c < 0.55:
+            break
+        key = clean_text(it["title"])
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"score": round(c, 2), "item": it})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _materialize(best, ep=0):
+    """候选 -> 可起播记录（选定第几集、播放线路）。"""
+    eps = _episodes(best.get("play"))
     if not eps:
         return None
     idx = 0
@@ -512,17 +698,36 @@ def search_vod(kw, ep=0):
     label, url = eps[idx]
     return {"title": best["title"], "url": url, "ep_label": label or ("第%d集" % (idx + 1)),
             "ep_index": idx + 1, "ep_total": len(eps), "api": best["api"],
-            "vod_id": best.get("vod_id") or "", "flag": (best.get("play_from") or "").split("$$$")[0],
-            "direct": ".m3u8" in url or ".mp4" in url, "score": round(score, 2)}
+            "vod_id": best.get("vod_id") or "",
+            "flag": (best.get("play_from") or "").split("$$$")[0],
+            "direct": ".m3u8" in url or ".mp4" in url}
+
+
+def search_vod(kw, ep=0):
+    cands = search_vod_candidates(kw)
+    if not cands or cands[0]["score"] < 0.6:
+        return None
+    got = _materialize(cands[0]["item"], ep)
+    if not got:
+        return None
+    got["score"] = cands[0]["score"]
+    return got
 
 
 # ---------------------------------------------------------------- 执行解析
 EXEC_ACTIONS = {"live_channel", "open_live", "next_channel", "search_vod", "resume_last"}
 
 
-def resolve(r):
-    """把意图补成可执行指令：给出 url 或 control 类型。"""
+def resolve(r, client=None):
+    """把意图补成可执行指令：给出 url 或 control 类型。
+
+    片名有歧义（几部片子分数咬得很近）时不下发播放，先反问一句，
+    由下一轮回答锁定 —— 这就是多轮澄清的入口。
+    """
     a = r.get("action")
+    if r.get("resolved"):
+        # 多轮澄清已经锁定具体片源，不能再搜一次（会选到别的）
+        return r
     if a not in EXEC_ACTIONS:
         return r
     if a == "live_channel":
@@ -562,17 +767,22 @@ def resolve(r):
         else:
             r.update({"action": "none", "reply": rules.reply("resume_empty")})
         return r
-    # search_vod
-    got = search_vod(r.get("target"), r.get("ep") or 0)
-    if got:
-        save_last_watch(got)
-        r.update({"action": "search_vod", "url": got["url"], "title": got["title"],
-                  "word": r.get("target") or got["title"], "site": got["api"],
-                  "vod_id": got.get("vod_id", ""),
-                  "flag": got.get("flag", ""), "ep_label": got["ep_label"],
-                  "ep_index": got["ep_index"], "ep_total": got["ep_total"],
-                  "direct": got["direct"], "reply": "放" + got["title"] + got["ep_label"]})
-        return r
+    # search_vod：先看是不是几部片子都像，像就先问一句再放
+    cands = search_vod_candidates(r.get("target"), limit=3)
+    if cands and cands[0]["score"] >= 0.6:
+        top = cands[0]["score"]
+        near = [c for c in cands if c["score"] >= 0.6 and top - c["score"] <= 0.06][:2]
+        if len(near) >= 2 and top < 0.92:
+            titles = [c["item"]["title"] for c in near]
+            _pending_set(client, near, "vod", r.get("ep") or 0)
+            r.update({"action": "clarify", "options": titles,
+                      "reply": "你说的是" + "，还是".join(titles) + "？"})
+            return r
+        got = _materialize(cands[0]["item"], r.get("ep") or 0)
+        if got:
+            save_last_watch(got)
+            r.update(_play_result(got))
+            return r
     # 规则拿到的关键词没搜到：让大模型猜一个片名再试一次
     if r.get("via") == "rule" and LLM_KEY:
         guess = llm_intent("我想看" + (r.get("target") or ""))
@@ -606,7 +816,7 @@ _log_lock = threading.Lock()
 
 # 只有这些情况值得留档：没听懂、没找到、没唤醒。成功的不落盘，只计数
 BAD_ACTIONS = {"none", None}
-BAD_VIA = {"none", "empty", "error"}   # no-wake 只计数不落盘，否则电视声会把日志刷满
+BAD_VIA = {"none", "empty", "error", "guide"}   # no-wake 只计数不落盘，否则电视声会把日志刷满
 
 
 def _bump_stats(r):
@@ -908,7 +1118,7 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/intent":
             cli = self._client_id()
             woke_hdr = (self.headers.get("X-Wake") or "").strip() == "1"
-            r = resolve(intent(q.get("text", [""])[0], None, cli, woke_hdr))
+            r = resolve(intent(q.get("text", [""])[0], None, cli, woke_hdr), cli)
             r["config_url"] = "http://%s/tvbox.json" % host
             r["steps"] = steps(r)
             return self._send(r)
@@ -945,7 +1155,8 @@ class H(BaseHTTPRequestHandler):
             ctx = build_ctx(j.get("state"), self.headers.get("X-TV-State"))
             t0 = time.time()
             woke_hdr = (self.headers.get("X-Wake") or "").strip() == "1"
-            r = resolve(intent(j.get("text", ""), ctx, self._client_id(), woke_hdr))
+            cli = self._client_id()
+            r = resolve(intent(j.get("text", ""), ctx, cli, woke_hdr), cli)
             r["ms"] = int((time.time() - t0) * 1000)
             host = self.headers.get("Host") or "127.0.0.1:%d" % PORT
             r["config_url"] = "http://%s/tvbox.json" % host
@@ -980,7 +1191,8 @@ class H(BaseHTTPRequestHandler):
             ctx = build_ctx(None, self.headers.get("X-TV-State"))
             try:
                 woke_hdr = (self.headers.get("X-Wake") or "").strip() == "1"
-                r = resolve(intent(text, ctx, self._client_id(), woke_hdr))
+                cli = self._client_id()
+                r = resolve(intent(text, ctx, cli, woke_hdr), cli)
             except Exception as e:  # noqa: BLE001
                 print("[voice] intent err %r" % (e,), flush=True)
                 r = {"action": "none", "target": "", "via": "error",
