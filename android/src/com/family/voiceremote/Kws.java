@@ -28,6 +28,7 @@ import java.io.ByteArrayOutputStream;
 final class Kws {
 
     private KeywordSpotter spotter;
+    private OnlineStream stream;          // 常驻流：连续喂音频，不用等整句
     private boolean ready;
     private String lastError = "";
 
@@ -74,7 +75,10 @@ final class Kws {
             cfg.setModelConfig(mc);
             cfg.setKeywordsFile(kws.getAbsolutePath());
             cfg.setKeywordsScore(1.0f);
-            cfg.setKeywordsThreshold(0.15f);
+            // 阈值从 0.15 降到 0.10：老人说方言时「小团」常发成「小谭/小端」，
+            // 叠词还可能只喊一半。宁可稍微灵敏一点（后面还有 ASR 复核），
+            // 也不要让老人喊十遍没反应 —— 误触发最多是回一句「我在」，代价很小。
+            cfg.setKeywordsThreshold(0.10f);
             cfg.setNumTrailingBlanks(1);
 
             spotter = new KeywordSpotter(null, cfg);
@@ -88,47 +92,48 @@ final class Kws {
         return ready;
     }
 
-    /** 对一段 16k 单声道音频做唤醒词检测；命中返回 true。 */
-    boolean hit(float[] samples) {
-        if (!ready || spotter == null || samples == null || samples.length < 4800) return false;
-        OnlineStream st = null;
+    /**
+     * 流式唤醒：常驻一个 OnlineStream，每来一小块音频就喂进去。
+     *
+     * 旧的 hit() 是「攒够一段再整体检测」，必须等端点分割出完整一句话，
+     * 电视一直响时永远分割不出来，表现为「在播放界面喊小团没反应」。
+     * 改成常驻流以后，喊完立刻命中，且不受电视声音影响。
+     */
+    boolean feed(float[] samples) {
+        if (!ready || spotter == null || samples == null || samples.length == 0) return false;
         try {
-            st = spotter.createStream("");
-            // Java API 是 acceptWaveform(样本, 采样率)，与 Python 相反
-            // 按 100ms 分块喂，每块解完立即取结果 —— 这是实测能命中的方式
-            int chunk = 1600;
+            if (stream == null) stream = spotter.createStream("");
+            int chunk = 1600;  // 100ms
             for (int i = 0; i < samples.length; i += chunk) {
                 int end = Math.min(i + chunk, samples.length);
                 float[] part = new float[end - i];
                 System.arraycopy(samples, i, part, 0, end - i);
-                st.acceptWaveform(part, 16000);
-                while (spotter.isReady(st)) {
-                    spotter.decode(st);
+                stream.acceptWaveform(part, 16000);
+                while (spotter.isReady(stream)) {
+                    spotter.decode(stream);
                 }
-                KeywordSpotterResult r = spotter.getResult(st);
+                KeywordSpotterResult r = spotter.getResult(stream);
                 String k = r == null ? "" : r.getKeyword();
                 if (k != null && !k.isEmpty()) {
+                    reset();
                     return true;
                 }
             }
-            // 补 0.6 秒尾静音，让最后一个字收敛
-            st.acceptWaveform(new float[9600], 16000);
-            st.inputFinished();
-            while (spotter.isReady(st)) {
-                spotter.decode(st);
-            }
-            KeywordSpotterResult r = spotter.getResult(st);
-            String k = r == null ? "" : r.getKeyword();
-            return k != null && !k.isEmpty();
-        } catch (Throwable t) {
             return false;
-        } finally {
-            if (st != null) {
-                try {
-                    st.release();
-                } catch (Throwable ignored) {
-                }
+        } catch (Throwable t) {
+            reset();
+            return false;
+        }
+    }
+
+    /** 命中后丢掉旧流，避免同一个词反复触发。 */
+    void reset() {
+        if (stream != null) {
+            try {
+                stream.release();
+            } catch (Throwable ignored) {
             }
+            stream = null;
         }
     }
 
