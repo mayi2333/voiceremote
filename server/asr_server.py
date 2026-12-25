@@ -182,12 +182,21 @@ def parse_channel(text):
     return None
 
 
-_LEAD = re.compile(r"^(?:我)?(?:想|要|想看|想听)?(?:看|放|播|搜|找|来|换到|打开)?(?:一下|一个|一部|个|部|点|点儿|下)?(?:那个|这个)?")
+_LEAD = re.compile(
+    r"^(?:我)?(?:想|要|想看|想听|帮我|给我)?"
+    r"(?:播放|收看|看看|放放|找找|搜搜|换到|打开|看|放|播|搜|找|来)?"
+    r"(?:一下|一个|一部|个|部|点|点儿|下)?(?:那个|这个)?")
 
 
 def strip_lead(text):
     t = re.sub(r"^(?:小度小度|小度|你好|喂|哎)", "", clean_text(text))
-    t = _LEAD.sub("", t)
+    # 复合动词（"播放哆啦A梦"）要连着剥两轮："播"剥完还剩"放哆啦A梦"，
+    # 那样会拿"放哆啦A梦"去搜片名，回一句「没找到放哆啦A梦」。
+    for _ in range(3):
+        new = _LEAD.sub("", t, count=1)
+        if new == t:
+            break
+        t = new
     # 去掉集数后缀："父母爱情第5集" -> "父母爱情"
     t = _EP_RE.sub("", t)
     t = re.sub(r"(?:吧|嘛|噻|啊|呀|哦|咯|哈|咧|呢|得了|的)$", "", t)
@@ -283,6 +292,8 @@ _ORD_NUM = {"一": 0, "1": 0, "二": 1, "2": 1, "两": 1, "三": 2, "3": 2}
 _SHORT_ORD = re.compile(
     r"^(?:就|选|看|要|是|就要|就选|就要第|就看)?第?([一二三两123])(?:个|部|台|集|条)?(?:吧|呢|啊)?$")
 _DENY_RE = re.compile(r"^(不是|不对|不要|不看|错了|都不|算了|不用|取消|换一个|换一部|不要这个|没对)")
+# 反问之后老人说「随便/都行/你看着办」——这是"你替我挑一个"，不是新指令
+_ANY_RE = re.compile(r"随便|都行|都可以|你看着办|你定|你挑|哪个都|无所谓|你说了算")
 _YES_RE = re.compile(r"^(对|是|是的|好啊|好|行|嗯|可以|要得|就这个|就是这个|没错|中)")
 
 
@@ -311,6 +322,9 @@ def _pick_option(text, titles):
         return "none", -1
     if _DENY_RE.match(t):
         return "deny", -1
+    if _ANY_RE.search(t):
+        # 「随便放一个」：反问已经把候选收窄到这两部，替老人挑第一部即可
+        return "any", 0
     m = _SHORT_ORD.match(t)
     if m:
         i = _ORD_NUM.get(m.group(1), -1)
@@ -559,11 +573,21 @@ def intent(text, ctx=None, client=None, skip_wake=False):
         for _, phrase in rules.command_phrases():
             cmd_conf = max(cmd_conf, sim(upy2, fuzzy_py(phrase)))
         is_new_cmd = cmd_conf >= 0.7 or bool(parse_channel(ans))
+        # 「第一个」对「下一个」有 0.77 的拼音相似度，会被误判成换集指令，
+        # 结果跳过了澄清选择。有 pending 时，"选第几个/随便/是/不是"这类回答
+        # 必须先按回答处理，不能被模糊的指令相似度抢走。
+        if is_new_cmd and _SHORT_ORD.match(clean_text(ans)):
+            is_new_cmd = False
         kind, idx = ("none", -1) if is_new_cmd else _pick_option(
             ans, [o["title"] for o in p["options"]])
-        if kind in ("pick", "yes"):
+        if kind in ("pick", "yes", "any"):
             _pending.pop(client, None)
-            item = p["options"][idx if kind == "pick" else 0]["item"]
+            # any（随便放一个）：从候选里挑一个能播的
+            if kind == "any":
+                idx = 0
+            elif kind == "yes":
+                idx = 0
+            item = p["options"][idx]["item"]
             got = _materialize(item, p.get("ep") or 0)
             if got:
                 save_last_watch(got)
