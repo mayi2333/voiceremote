@@ -9,8 +9,8 @@ import android.content.SharedPreferences;
  * 开机自启：手机/平板重启后自动把语音服务拉起来，不需要人手动点。
  * 前提是用户已经在 App 里开过「开机自启」（默认开）。
  *
- * 同时把三条复活路径都排上：AlarmManager 看门狗、JobScheduler 周期任务。
- * （无障碍守护由系统自己绑定，不用这里排。）
+ * 同时把两条定时路径排上：AlarmManager 看门狗、JobScheduler 周期任务。
+ * （通知监听守护由系统自己绑定，不用这里排。）
  */
 public class BootReceiver extends BroadcastReceiver {
 
