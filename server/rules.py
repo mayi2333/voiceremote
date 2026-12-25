@@ -110,6 +110,11 @@ DEFAULTS = {
         "server_err": "服务出了点问题，等一下再喊",
         "asr_empty": "没听清，再说一遍",
         "fongmi_missing": "播放软件没开，我先开一下",
+
+        # 多轮澄清（大模型引导）
+        "clarify": "你是想看哪一个？",
+        "clarify_name": "你说片名",
+        "guide": "没听清，你是想换台，还是想看哪个节目？",
     },
 }
 
@@ -281,7 +286,7 @@ def steps_for(r):
         return [{"op": "home"}]
     if a == "back":
         return [{"op": "back"}]
-    if a in ("dismiss", "wake_only", "none"):
+    if a in ("dismiss", "wake_only", "none", "clarify"):
         return [{"op": "none"}]  # 只出声，不动画面
     if a == "live_channel" and r.get("url"):
         return [{"op": "open"}, {"op": "push", "url": r["url"], "wait": 350}]
