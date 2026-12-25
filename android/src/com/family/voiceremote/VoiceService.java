@@ -136,7 +136,7 @@ public class VoiceService extends Service {
             wakeAt = 0;
             wakeWindow = WAKE_WINDOW_MS;
             needAck = false;
-            Overlay.dismiss();
+            Overlay.hideNow();
             STATUS = "监听中（等唤醒词）";
             log("唤醒后没听到指令，已自动取消");
         }
@@ -385,7 +385,9 @@ public class VoiceService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (RUNNING) return START_STICKY;
+        // 不能只看 RUNNING：收音线程可能已经退出而标志没清干净（旧版本的僵尸态）。
+        // 线程还活着才认为服务正常，否则重新拉起收音。
+        if (RUNNING && worker != null && worker.isAlive()) return START_STICKY;
         notifyForeground();
         acquireCpuLock();
         RUNNING = true;
@@ -397,10 +399,47 @@ public class VoiceService extends Service {
         if (CLIENT_ID == null || CLIENT_ID.isEmpty()) CLIENT_ID = "tv";
         STATUS = "启动中…";
         log("服务启动");
+        // 卡片收起 = 本轮对话结束：清掉免唤醒窗口，下句话必须重新喊唤醒词。
+        // 这样「看得到卡片就能直接说」是唯一规则，不会再出现卡片没了还能接着说。
+        Overlay.onClosed = new Runnable() {
+            @Override
+            public void run() {
+                if (wakeAt == 0) return;
+                wakeAt = 0;
+                wakeWindow = WAKE_WINDOW_MS;
+                needAck = false;
+                ui.removeCallbacks(wakeTimeout);
+                ui.removeCallbacks(ackTask);
+                log("本轮结束（卡片已收起），等下次唤醒");
+            }
+        };
         worker = new Thread(new Runnable() {
             @Override
             public void run() {
-                loop();
+                // loop() 有多条 return 路径（麦克风失败、录音启动失败、stop 置位）。
+                // 除了主动停止，任何退出都要自己重试 —— 否则线程结束了但 RUNNING 还是 true，
+                // 服务变成"进程在、但已经不收音"的僵尸态，喊什么都没反应。
+                int fails = 0;
+                while (!stop) {
+                    try {
+                        loop();
+                    } catch (Throwable t) {
+                        log("收音线程异常: " + t);
+                    }
+                    if (stop) break;
+                    fails++;
+                    RUNNING = false;          // 如实反映：现在不工作了
+                    STATUS = "正在恢复…";
+                    log("收音中断，2 秒后重启（第 " + fails + " 次）");
+                    sleep(fails <= 5 ? 2000 : 15000);
+                    if (stop) break;
+                    RUNNING = true;
+                    STATUS = "监听中（等唤醒词）";
+                }
+                if (stop) {
+                    RUNNING = false;
+                    STATUS = "已停止";
+                }
             }
         }, "voice-loop");
         worker.start();
@@ -408,7 +447,10 @@ public class VoiceService extends Service {
         // 服务起来就把看门狗排上（幂等），这样即使不是从按钮启动的，
         // 被杀后 15 分钟内也会被拉回来
         WatchdogReceiver.schedule(this);
-        return START_STICKY;
+        // START_REDELIVER_INTENT 而不是 STICKY：STICKY 重启时不给 Intent，
+        // 早先启动失败的话没人再叫醒它；REDELIVER 会把最后一次 Intent 重新投递，
+        // 服务就一定会走到 onStartCommand 完整初始化一遍。
+        return START_REDELIVER_INTENT;
     }
 
     @Override
@@ -846,7 +888,7 @@ public class VoiceService extends Service {
                 Overlay.show(this, reply, text);
                 speak(reply);
             } else {
-                Overlay.dismiss();
+                Overlay.hideNow();
             }
             return;
         }
@@ -886,6 +928,11 @@ public class VoiceService extends Service {
                     exec(ctx0, jobj, sp0, myEpoch, false);
                 } catch (Exception e) {
                     log("执行失败: " + e);
+                } finally {
+                    // 本轮操作已执行完 → 收起卡片，本轮结束。
+                    // 但回复语可能还在播，等它说完再收（否则卡片先没了、声音还在响，
+                    // 老人会以为还有下一轮）。最多等 8 秒，避免长句把卡片挂太久。
+                    Overlay.hideAfterSpeech(quietUntil, 8000);
                 }
             }
         });
@@ -934,7 +981,8 @@ public class VoiceService extends Service {
             if (st0 == null) continue;
             String op0 = st0.optString("op", "none");
             if ("control".equals(op0) || "push".equals(op0) || "key".equals(op0)
-                    || "cast".equals(op0) || "open".equals(op0) || "back".equals(op0)) {
+                    || "cast".equals(op0) || "open".equals(op0) || "back".equals(op0)
+                    || "tap".equals(op0)) {
                 needTv = true;
                 break;
             }
@@ -1009,6 +1057,11 @@ public class VoiceService extends Service {
                     break;
                 case "key":
                     key(port, st.optString("key", "ok"));
+                    break;
+                case "tap":
+                    // 点一下视频画面：播放器还没起来时用它把播放器唤出来。
+                    // 老人看到的是"详情页一张卡片"，点一下才会真正起播。
+                    key(port, "ok");
                     break;
                 case "cast":
                     cast(port, st.optString("config", ""), st.optString("site", ""),
@@ -1129,7 +1182,12 @@ public class VoiceService extends Service {
         if (body.isEmpty()) return "";
         try {
             JSONObject o = new JSONObject(body);
+            // FongMi 在没有播放器时返回 {}：这时不能报 state=0（会被理解成"暂停中"），
+            // 要明确告诉服务端"播放器还没起来"。老人在详情页看到一张卡片、
+            // 说"开始播放"没反应，就是这里把情况报错了。
+            boolean hasPlayer = o.has("state") || o.has("url") || o.has("title");
             JSONObject st = new JSONObject();
+            st.put("player", hasPlayer);                    // 播放器是否存在
             st.put("state", o.optInt("state", 0));
             st.put("title", o.optString("title", ""));
             st.put("position", o.optLong("position", 0));
