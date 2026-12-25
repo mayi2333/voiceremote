@@ -13,8 +13,23 @@ import android.service.notification.StatusBarNotification;
  */
 public class KeepAliveService extends NotificationListenerService {
 
+    /**
+     * 系统重新把通知监听服务绑上来的时刻 —— 这也是「进程刚被重建」的信号，
+     * 顺手检查并拉起语音服务。系统清理后重绑时会走到这里。
+     */
+    @Override
+    public void onListenerConnected() {
+        super.onListenerConnected();
+        VoiceService.log("通知守护已连接");
+        check();
+    }
+
     @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
+        check();
+    }
+
+    private void check() {
         try {
             SharedPreferences sp = getSharedPreferences("cfg", MODE_PRIVATE);
             if (!sp.getBoolean("enabled", true)) return;
