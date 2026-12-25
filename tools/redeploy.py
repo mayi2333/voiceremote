@@ -21,6 +21,8 @@ print(out, flush=True)
 print('[3] restart', flush=True)
 run(c, 'docker rm -f voiceremote 2>/dev/null; true', 90)
 cmd = ('docker run -d --name voiceremote --restart unless-stopped --network host '
+       # 容器日志必须限大小，否则 [http] 每行累积会把 5.8G 的小盘吃满
+       '--log-opt max-size=8m --log-opt max-file=2 '
        f'-v {APP}/model:/model:ro -v {APP}/data:/data '
        '-e ASR_MODEL_DIR=/model -e DATA_DIR=/data -e PORT=3070 '
        f'-e LLM_BASE={LLM_BASE} -e LLM_KEY={LLM_KEY} '
