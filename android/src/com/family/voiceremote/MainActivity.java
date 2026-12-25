@@ -68,7 +68,7 @@ public class MainActivity extends Activity {
 
 
         toggle = new Button(this);
-        toggle.setText("开始免唤醒");
+        toggle.setText("开启语音控制");
         toggle.setTextSize(20);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, (int) (64 * d));
@@ -166,7 +166,7 @@ public class MainActivity extends Activity {
         public void run() {
             statusView.setText(VoiceService.STATUS);
             logView.setText(VoiceService.LOG);
-            toggle.setText(VoiceService.RUNNING ? "停止" : "开始免唤醒");
+            toggle.setText(VoiceService.RUNNING ? "关闭语音控制" : "开启语音控制");
             if (overlayBtn != null) {
                 boolean ok = Build.VERSION.SDK_INT < 23
                         || android.provider.Settings.canDrawOverlays(MainActivity.this);
@@ -183,16 +183,23 @@ public class MainActivity extends Activity {
                 .apply();
     }
 
+    /**
+     * 开 / 关整个语音控制。
+     * 状态会存下来：关掉之后开机不再自启，避免老人关了又被莫名其妙拉起来。
+     */
     private void onToggle() {
         save();
         if (VoiceService.RUNNING) {
+            sp.edit().putBoolean("enabled", false).putBoolean("autostart", false).apply();
             stopService(new Intent(this, VoiceService.class));
+            statusView.setText("语音控制已关闭（开机不会自启）");
             return;
         }
         if (!hasAudio()) {
             ensurePermissions();
             return;
         }
+        sp.edit().putBoolean("enabled", true).putBoolean("autostart", true).apply();
         Intent i = new Intent(this, VoiceService.class);
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
         else startService(i);
@@ -273,7 +280,7 @@ public class MainActivity extends Activity {
                 }
                 return;
             }
-            statusView.setText("授权已完成，可以开始免唤醒了");
+            statusView.setText("授权已完成，可以开启语音控制了");
         }
     }
 
