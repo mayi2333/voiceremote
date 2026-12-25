@@ -10,8 +10,8 @@ AJ="$ROOT/tools/sdk/platforms/android-34/android.jar"
 SJ="$ROOT/tools/sherpa/aar/classes.jar"   # sherpa-onnx 的 Java 包装类（Kws 依赖）
 KT="$ROOT/tools/kt/kotlin-stdlib.jar"     # 上面那些类是用 Kotlin 写的，运行时必须一起进 dex
 OUT="android/build"
-VER_CODE=27
-VER_NAME=5.8
+VER_CODE=28
+VER_NAME=5.9
 
 rm -rf "$OUT"
 mkdir -p "$OUT/classes" "$OUT/dex" dist
@@ -26,7 +26,7 @@ fi
 "$BT/aapt2.exe" link -o "$OUT/base.apk" \
   --manifest android/AndroidManifest.xml \
   -I "$AJ" -A android/assets $RES_ARGS \
-  --min-sdk-version 24 --target-sdk-version 34 \
+  --min-sdk-version 24 --target-sdk-version 25 \
   --version-code "$VER_CODE" --version-name "$VER_NAME"
 
 echo '[2] javac'
