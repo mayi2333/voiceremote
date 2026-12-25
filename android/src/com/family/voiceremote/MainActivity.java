@@ -2,8 +2,6 @@ package com.family.voiceremote;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.AlertDialog;
-import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -246,9 +244,7 @@ public class MainActivity extends Activity {
                 diagBtn.setText("上传日志");
             }
             if (guardBtn != null) {
-                boolean a11yOn = GuardService.enabled(MainActivity.this);
-                boolean notifOn = notifyAccessEnabled();
-                guardBtn.setText((a11yOn || notifOn) ? "守护已开" : "常驻守护");
+                guardBtn.setText(notifyAccessEnabled() ? "守护已开" : "常驻守护");
             }
             ui.postDelayed(this, 600);
         }
@@ -303,57 +299,17 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * 常驻守护：弹一个对话框，两条守护路径（无障碍 / 通知监听）各自显示状态，
-     * 点哪条都能进对应的系统设置页 —— 随时可以重进，不会被"已开启"挡住。
+     * 常驻守护：只保留实测有效的一条 —— 通知监听（语音遥控通知守护）。
      *
-     * 以前是顺序式：开了无障碍就只剩"去开通知"，两个都开了就什么都不弹，
-     * 之后再点毫无反应（用户说的「后面再也点不进」就是这个）。
+     * 日志证据（诊断包 keep= notif=true）：
+     *   通知守护已连接 → 通知守护：服务不在了，拉起来 → 服务启动
+     * 系统在「清后台 / 重启」后重建进程时会先重绑 NotificationListenerService，
+     * onListenerConnected 里检查语音服务并拉起。无障碍那条在本机从未生效过，已整条删除。
+     *
+     * 点这个按钮永远直接跳「通知使用权」设置页：开着可以关，关着可以开，不会再点了没反应。
      */
     private void openGuardSetting() {
-        try {
-            final boolean a11y = GuardService.enabled(this);
-            final boolean notif = notifyAccessEnabled();
-            String msg = "两条守护路径，开哪条都能让「清后台 / 重启」后自动恢复：\n\n"
-                    + "1) 语音遥控守护（无障碍）  " + (a11y ? "已开" : "未开") + "\n"
-                    + "   · 系统会重绑它来拉起小团\n"
-                    + "   · 有些机器重启后会被系统自动关掉，掉了就回来再点开\n\n"
-                    + "2) 语音遥控通知守护  " + (notif ? "已开" : "未开") + "\n"
-                    + "   · 系统重绑它时会拉起小团\n"
-                    + "   · 实测这条最稳（日志里「通知守护已连接 → 服务不在了，拉起来」）\n\n"
-                    + "两个都开也没关系，谁先醒谁拉。";
-            new AlertDialog.Builder(this)
-                    .setTitle("常驻守护")
-                    .setMessage(msg)
-                    .setPositiveButton("开 无障碍守护",
-                            new DialogInterface.OnClickListener() {
-                                @Override
-                                public void onClick(DialogInterface d, int w) {
-                                    openA11ySettings();
-                                }
-                            })
-                    .setNeutralButton("开 通知守护",
-                            new DialogInterface.OnClickListener() {
-                                @Override
-                                public void onClick(DialogInterface d, int w) {
-                                    openNotifSettings();
-                                }
-                            })
-                    .setNegativeButton("关闭", null)
-                    .show();
-        } catch (Exception e) {
-            statusView.setText("无法打开常驻守护: " + e);
-        }
-    }
-
-    private void openA11ySettings() {
-        try {
-            Intent i = new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS);
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(i);
-            statusView.setText("请找到「语音遥控守护」并打开，然后返回");
-        } catch (Exception e) {
-            statusView.setText("无法打开无障碍设置: " + e);
-        }
+        openNotifSettings();
     }
 
     private void openNotifSettings() {
@@ -475,10 +431,10 @@ public class MainActivity extends Activity {
             statusView.setText("请把「自启动 / 后台运行」也打开，然后返回");
             return;
         }
-        // 5) 常驻守护（无障碍）：清后台后系统自动重绑它，借它把语音服务拉回来
-        if (!GuardService.enabled(this) && !sp.getBoolean("guard_tried", false)) {
+        // 5) 常驻守护（通知监听）：清后台/重启后系统重绑它，借它把语音服务拉回来
+        if (!notifyAccessEnabled() && !sp.getBoolean("guard_tried", false)) {
             sp.edit().putBoolean("guard_tried", true).apply();
-            openA11ySettings();
+            openNotifSettings();
             return;
         }
         authChain = CHAIN_NONE;
@@ -578,10 +534,6 @@ public class MainActivity extends Activity {
     private void ensurePermissions() {
         java.util.ArrayList<String> need = new java.util.ArrayList<String>();
         if (!hasAudio()) need.add(Manifest.permission.RECORD_AUDIO);
-        if (Build.VERSION.SDK_INT >= 33
-                && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
-            need.add("android.permission.POST_NOTIFICATIONS");
-        }
         if (!need.isEmpty()) {
             requestPermissions(need.toArray(new String[0]), REQ_PERM);
         }
