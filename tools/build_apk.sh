@@ -10,16 +10,22 @@ AJ="$ROOT/tools/sdk/platforms/android-34/android.jar"
 SJ="$ROOT/tools/sherpa/aar/classes.jar"   # sherpa-onnx 的 Java 包装类（Kws 依赖）
 KT="$ROOT/tools/kt/kotlin-stdlib.jar"     # 上面那些类是用 Kotlin 写的，运行时必须一起进 dex
 OUT="android/build"
-VER_CODE=25
-VER_NAME=5.6
+VER_CODE=26
+VER_NAME=5.7
 
 rm -rf "$OUT"
 mkdir -p "$OUT/classes" "$OUT/dex" dist
 
 echo '[1] aapt2 link'
+# res 里目前只有一个无障碍服务配置；没有 res 目录时自动跳过（向后兼容）
+RES_ARGS=""
+if [ -d android/res ]; then
+  "$BT/aapt2.exe" compile --dir android/res -o "$OUT/res.zip"
+  RES_ARGS="-R $OUT/res.zip"
+fi
 "$BT/aapt2.exe" link -o "$OUT/base.apk" \
   --manifest android/AndroidManifest.xml \
-  -I "$AJ" -A android/assets \
+  -I "$AJ" -A android/assets $RES_ARGS \
   --min-sdk-version 24 --target-sdk-version 34 \
   --version-code "$VER_CODE" --version-name "$VER_NAME"
 
