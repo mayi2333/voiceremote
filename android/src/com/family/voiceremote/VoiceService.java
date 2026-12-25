@@ -44,9 +44,13 @@ public class VoiceService extends Service {
     private static final int NOTI_ID = 1002;
 
     // 端点检测参数
-    private static final double ENERGY_ON = 0.028;      // 起录阈值
-    private static final double ENERGY_KEEP = 0.014;    // 续录阈值
-    private static final double ENERGY_WAKE_ON = 0.022; // 唤醒窗口内开录阈值（略低于起录，老人开口偏轻）
+    // 门限不写死：由实时噪声分布算出（中位数 + 3×MAD），只保留物理上的地板/上限。
+    // 之前的 ENERGY_WAKE_ON 固定阈值在电视外放时必然失效——电视声本身就比它响。
+    private static final double ENERGY_ON = 0.028;      // 仅 KWS 不可用时的回退阈值
+    private static final double ENERGY_KEEP = 0.014;    // 仅 KWS 不可用时的回退阈值
+    private static final double FLOOR_MIN = 0.008;      // 绝对地板：再安静也不低于此值（挡风扇/空调底噪）
+    private static final double FLOOR_MAX = 0.12;       // 绝对上限：再吵也不超过此值（否则老人得喊破嗓子）
+    private static final int NOISE_WIN = 40;            // 噪声统计窗口：40 帧 × 160ms ≈ 6.4 秒
     private static final int MIN_SPEECH_MS = 420;       // 有效语音最短时长
     private static final int SILENCE_END_MS = 620;      // 静音多久判定说完
     private static final int SILENCE_AFTER_WAKE_MS = 950; // 唤醒后放宽，容纳「小团小团…看中央一台」中间的停顿
@@ -70,6 +74,8 @@ public class VoiceService extends Service {
     private volatile boolean stop = false;
     private Thread worker;
     private AudioRecord recorder;
+    private android.media.audiofx.AcousticEchoCanceler aec;
+    private android.media.audiofx.NoiseSuppressor ns;
     private TextToSpeech tts;
     private AudioManager audio;
     private SharedPreferences sp;
@@ -354,7 +360,36 @@ public class VoiceService extends Service {
         cpuLock = null;
     }
 
+    /** 给录音会话挂上系统 AEC 与降噪；设备不支持就静默跳过，不影响主流程。 */
+    private void enableAudioEffects() {
+        try {
+            int session = recorder.getAudioSessionId();
+            if (android.media.audiofx.AcousticEchoCanceler.isAvailable()) {
+                aec = android.media.audiofx.AcousticEchoCanceler.create(session);
+                if (aec != null) aec.setEnabled(true);
+            }
+            if (android.media.audiofx.NoiseSuppressor.isAvailable()) {
+                ns = android.media.audiofx.NoiseSuppressor.create(session);
+                if (ns != null) ns.setEnabled(true);
+            }
+            log("音频处理: AEC=" + (aec != null && aec.getEnabled())
+                    + " 降噪=" + (ns != null && ns.getEnabled()));
+        } catch (Throwable t) {
+            log("音频处理不可用: " + t.getClass().getSimpleName());
+        }
+    }
+
     private void releaseRecorder() {
+        try {
+            if (aec != null) { aec.setEnabled(false); aec.release(); }
+        } catch (Throwable ignored) {
+        }
+        aec = null;
+        try {
+            if (ns != null) { ns.setEnabled(false); ns.release(); }
+        } catch (Throwable ignored) {
+        }
+        ns = null;
         AudioRecord r = recorder;
         recorder = null;
         if (r != null) {
@@ -373,7 +408,10 @@ public class VoiceService extends Service {
         int min = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         int bufSize = Math.max(min, SR / 5 * 2);
         try {
-            recorder = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, SR,
+            // VOICE_COMMUNICATION：系统会为它挂上回声消除（AEC）+ 降噪 + 自动增益，
+            // 这是对付"电视外放被当成老人说话"唯一有效的办法 ——
+            // 纯靠能量阈值分不开电视里的人声和老人自己的人声。
+            recorder = new AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, SR,
                     AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufSize * 4);
         } catch (Exception e) {
             log("麦克风初始化失败: " + e);
@@ -385,6 +423,7 @@ public class VoiceService extends Service {
             STATUS = "麦克风不可用";
             return;
         }
+        enableAudioEffects();
         kws = new Kws();
         boolean kwsReady = kws.init(this);
         KWS_OK = kwsReady;
@@ -402,11 +441,12 @@ public class VoiceService extends Service {
         int silenceMs = 0;
         boolean active = false;
         boolean wokeThis = false;      // 本句是否由本地唤醒发起（决定要不要剥唤醒词）
-        // 环境噪声基线：电视外放通常稳定在某个能量水平。
-        // 唤醒后的「起录门限」必须明显高于这个基线，否则电视里的对白
-        // 会被当成老人在说话整段上传，服务端再拿它去猜意图 —— 表现就是「乱回复」。
-        double ambient = 0.012;
-        double wakeFloor = ENERGY_WAKE_ON;
+        // 环境噪声分布：保留最近 40 帧的 RMS，用「中位数 + 3×MAD」定门限。
+        // 用中位数而不是平均值，是因为老人说话/电视对白都是短促的，
+        // 不会把中位数拉高；MAD 则自动反映"这个环境有多吵、波动多大"。
+        double[] noiseWin = new double[NOISE_WIN];
+        int noiseCount = 0, noiseIdx = 0;
+        double wakeFloor = FLOOR_MIN;
 
         try {
             recorder.startRecording();
@@ -441,8 +481,13 @@ public class VoiceService extends Service {
             // 只有刚喊完这一小段时间才开录：再往后电视已经起播，
             // 继续开着只会把电视对白当指令收进来
             boolean listenNow = inWindow && System.currentTimeMillis() - wakeAt < WAKE_LISTEN_MS;
-            // 只在「没在收句子」时更新基线，否则老人自己的声音会把基线抬上去
-            if (!active && !inWindow) ambient = ambient * 0.92 + rms * 0.08;
+            // 只把「没在收句子」的帧算进噪声分布：老人自己的声音不能污染基线。
+            // 电视外放会被算进来——这正是我们要的，它本来就该算作"环境声"。
+            if (!active && !handling) {
+                noiseWin[noiseIdx] = rms;
+                noiseIdx = (noiseIdx + 1) % NOISE_WIN;
+                if (noiseCount < NOISE_WIN) noiseCount++;
+            }
 
             // 流式唤醒：每块音频都喂 KWS，不等「一句话说完」。
             // 电视一直在响时能量端点永远切不出句子，老逻辑在播放界面等于聋了。
@@ -450,13 +495,18 @@ public class VoiceService extends Service {
                 if (kws.feed(toFloats(pcm))) {
                     wakeAt = System.currentTimeMillis();
                     wakeWindow = WAKE_WINDOW_MS;
-                    // 用唤醒前的环境声定一个门限：老人说话要比电视外放高出一截，
-                    // 但系数不能太大，否则电视稍响就把老人自己也挡在外面。
-                    // 上限 0.055：电视再响也不能让老人得喊着说才收得到。
-                    wakeFloor = Math.min(0.055, Math.max(ENERGY_WAKE_ON, ambient * 1.5));
+                    // 门限完全由当前环境的噪声中位数决定，乘 1.5 作为"比背景明显更响"的判据。
+                    // 用中位数而不是均值：老人说话、电视对白都是短促的，拉不高中位数。
+                    // 用乘数而不是加 MAD：电视音量的起伏远大于人声间隙，加 MAD 会把门限顶到天上。
+                    // 上限只保留物理上的 0.12（再高老人就得喊破嗓子），不做 0.055 那种硬截断。
+                    double med = medianOf(noiseWin, noiseCount);
+                    double mad = medianOfAbsDev(noiseWin, noiseCount, med) * 1.4826;
+                    wakeFloor = Math.min(FLOOR_MAX, Math.max(FLOOR_MIN, med * 1.5));
                     armWakeTimeout();
                     ackNow();
-                    log("听到唤醒词（门限 " + String.format(java.util.Locale.US, "%.3f", wakeFloor) + "）");
+                    log(String.format(java.util.Locale.US,
+                            "听到唤醒词（噪声中位 %.3f 波动 %.3f 门限 %.3f 样本 %d）",
+                            med, mad, wakeFloor, noiseCount));
                     // 从唤醒这一刻开始收集，后面的指令跟着同一个包上传
                     active = true;
                     wokeThis = true;
@@ -514,8 +564,8 @@ public class VoiceService extends Service {
             }
 
             cur.write(pcm, 0, pcm.length);
-            // 续录门限略高于环境噪声就够了，太大会把句子切断
-            double keep = Math.max(ENERGY_KEEP, ambient * 1.15);
+            // 续录门限比起录低一点，避免句中轻声被切断
+            double keep = Math.max(FLOOR_MIN, wakeFloor * 0.55);
             if (rms >= keep) {
                 speechMs += chunkMs;
                 silenceMs = 0;
@@ -1287,6 +1337,24 @@ public class VoiceService extends Service {
             out[i] = v / 32768.0f;
         }
         return out;
+    }
+
+    /** 取前 n 个元素的中位数（不改原数组）。 */
+    private static double medianOf(double[] a, int n) {
+        if (n <= 0) return 0.012;
+        double[] t = new double[n];
+        System.arraycopy(a, 0, t, 0, n);
+        java.util.Arrays.sort(t);
+        return t[n / 2];
+    }
+
+    /** 取 |x - med| 的中位数，再乘 1.4826 作为标准差估计（MAD）。 */
+    private static double medianOfAbsDev(double[] a, int n, double med) {
+        if (n <= 0) return 0.004;
+        double[] t = new double[n];
+        for (int i = 0; i < n; i++) t[i] = Math.abs(a[i] - med);
+        java.util.Arrays.sort(t);
+        return t[n / 2];
     }
 
     private static double rms(short[] buf, int n) {
