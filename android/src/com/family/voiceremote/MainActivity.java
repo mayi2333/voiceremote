@@ -2,9 +2,13 @@ package com.family.voiceremote;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ComponentName;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -18,6 +22,8 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+
+import java.util.List;
 
 public class MainActivity extends Activity {
 
@@ -33,6 +39,7 @@ public class MainActivity extends Activity {
     private Button overlayBtn;
     private Button diagBtn;
     private Button guardBtn;
+    private Button homeBtn;
     private SharedPreferences sp;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
@@ -136,6 +143,13 @@ public class MainActivity extends Activity {
                 }, 2600);
             }
         });
+        homeBtn = addButton(row2, "小团桌面", d);
+        homeBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openHomeDialog();
+            }
+        });
         root.addView(row2);
 
         LinearLayout row3 = buttonRow(d);
@@ -213,6 +227,8 @@ public class MainActivity extends Activity {
         return b;
     }
 
+    private int tickN = 0;
+
     private final Runnable tick = new Runnable() {
         @Override
         public void run() {
@@ -245,6 +261,11 @@ public class MainActivity extends Activity {
             if (guardBtn != null) {
                 guardBtn.setText(GuardService.enabled(MainActivity.this) ? "守护已开" : "常驻守护");
             }
+            // 桌面状态查 PackageManager 比较重，5 秒刷一次就够
+            if (homeBtn != null && (tickN % 8) == 0) {
+                homeBtn.setText(isOurHome() ? "桌面 已切换" : "小团桌面");
+            }
+            tickN++;
             ui.postDelayed(this, 600);
         }
     };
@@ -335,6 +356,138 @@ public class MainActivity extends Activity {
         } catch (Throwable t) {
             return false;
         }
+    }
+
+    /**
+     * 小团桌面：把本应用设为系统桌面（Launcher）。
+     *
+     * 这是本机唯一能做到「解锁到桌面后 100% 能唤醒」的办法：
+     * 后台保活只能提高概率（清理工具会把闹钟/任务/进程一起清），
+     * 但 Launcher 是系统每次解锁、开机、按主页键都必须拉起的进程，
+     * 只要桌面是我们，服务一定会在那一刻被拉起来。
+     */
+    private void openHomeDialog() {
+        try {
+            final boolean isHome = isOurHome();
+            String msg = isHome
+                    ? "当前已经是「小团桌面」。\n\n想换回小度桌面，点下面的按钮，或者到系统设置里把主屏幕应用改回去。"
+                    : "把小度桌面换成「小团桌面」后：\n\n"
+                    + "· 每次解锁、开机，系统都会先进小团桌面，小团一定会被叫醒\n"
+                    + "· 桌面上有大字时间、看电视按钮，老人更好用\n"
+                    + "· 想回小度原桌面，随时点桌面右下角的「小度桌面」\n\n"
+                    + "如果系统设置里能选「主屏幕应用」，直接选「语音遥控」即可；\n"
+                    + "找不到的话，用电脑执行一条 adb 命令（下面可以复制）。";
+            new AlertDialog.Builder(this)
+                    .setTitle("小团桌面")
+                    .setMessage(msg)
+                    .setPositiveButton(isHome ? "打开小团桌面" : "去系统设置选",
+                            new DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(DialogInterface d, int w) {
+                                    if (isHome) {
+                                        try {
+                                            startActivity(new Intent(MainActivity.this, HomeActivity.class));
+                                        } catch (Throwable ignored) {
+                                        }
+                                    } else {
+                                        enableHome(true);
+                                        openHomeSettings();
+                                    }
+                                }
+                            })
+                    .setNeutralButton(isHome ? "改回小度桌面" : "看 adb 命令",
+                            new DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(DialogInterface d, int w) {
+                                    if (isHome) restoreStockHome();
+                                    else showHomeAdb();
+                                }
+                            })
+                    .setNegativeButton("取消", null)
+                    .show();
+        } catch (Throwable t) {
+            statusView.setText("打开桌面设置失败: " + t);
+        }
+    }
+
+    /**
+     * 启用/停用「小团桌面」这个 HOME 组件。
+     *
+     * 默认停用：不参与 HOME 解析，按主页键不会跳选择框，老人完全无感。
+     * 点「小团桌面」时才启用 —— 启用后系统设置里才会出现「语音遥控」这个主屏幕选项。
+     */
+    private void enableHome(boolean on) {
+        try {
+            getPackageManager().setComponentEnabledSetting(
+                    new ComponentName(this, HomeActivity.class),
+                    on ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                            : PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                    PackageManager.DONT_KILL_APP);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 打开系统的「主屏幕应用 / 默认桌面」设置页。 */
+    private void openHomeSettings() {
+        try {
+            Intent i = new Intent(android.provider.Settings.ACTION_HOME_SETTINGS);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+            statusView.setText("请选择「语音遥控」作为主屏幕应用");
+            return;
+        } catch (Throwable ignored) {
+        }
+        try {
+            Intent i = new Intent(android.provider.Settings.ACTION_SETTINGS);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+            statusView.setText("请在设置里找到「主屏幕 / 默认桌面」，选「语音遥控」");
+        } catch (Throwable t) {
+            statusView.setText("无法打开设置: " + t);
+        }
+    }
+
+    private void showHomeAdb() {
+        final String cmd = "adb shell cmd package set-home-activity "
+                + getPackageName() + "/.HomeActivity";
+        new AlertDialog.Builder(this)
+                .setTitle("用 adb 设为默认桌面")
+                .setMessage("在电脑上执行：\n\n" + cmd
+                        + "\n\n想改回小度桌面：\n"
+                        + "adb shell cmd package set-home-activity <小度桌面包名>/<Activity>\n\n"
+                        + "（长按下面的文字可以复制）")
+                .setPositiveButton("知道了", null)
+                .show();
+    }
+
+    /** 把默认桌面改回小度原来的桌面（找系统里第一个非本应用的 HOME 应用）。 */
+    private void restoreStockHome() {
+        try {
+            Intent home = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
+            List<ResolveInfo> list = getPackageManager().queryIntentActivities(home, 0);
+            for (ResolveInfo ri : list) {
+                if (ri == null || ri.activityInfo == null) continue;
+                String p = ri.activityInfo.packageName;
+                if (p == null || p.equals(getPackageName())) continue;
+                Intent i = new Intent(Intent.ACTION_MAIN);
+                i.addCategory(Intent.CATEGORY_HOME);
+                i.setComponent(new ComponentName(p, ri.activityInfo.name));
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+                statusView.setText("已切回 " + p + "；也可到系统设置里改回");
+                // 停用我们的桌面组件，避免以后按主页弹出选择框
+                enableHome(false);
+                return;
+            }
+            statusView.setText("没找到其他桌面，请到系统设置里改");
+        } catch (Throwable t) {
+            statusView.setText("切回失败: " + t);
+        }
+    }
+
+    /** 当前默认桌面是不是本应用。 */
+    private boolean isOurHome() {
+        return VoiceService.isOurHome(this);
     }
 
     /**
