@@ -30,6 +30,8 @@ public class BootReceiver extends BroadcastReceiver {
             Intent svc = new Intent(context, VoiceService.class);
             if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(svc);
             else context.startService(svc);
+            // 排上看门狗：万一开机这次没起来，15 分钟内会被再拉一次
+            WatchdogReceiver.schedule(context);
         } catch (Throwable t) {
             VoiceService.log("开机自启失败: " + t);
         }
