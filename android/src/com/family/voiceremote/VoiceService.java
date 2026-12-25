@@ -49,6 +49,7 @@ public class VoiceService extends Service {
     private static final int PREROLL_MS = 260;          // 前置缓冲，避免吃掉首字
     private static final long COOLDOWN_MS = 900;        // 两次识别最小间隔
     private static final long WAKE_WINDOW_MS = 9000;    // 唤醒后这段时间内不用再喊
+    private static final long CLARIFY_MS = 18000;       // 反问后等老人回答，窗口放宽
 
     public static volatile boolean RUNNING = false;
     public static volatile String STATUS = "未启动";
@@ -65,6 +66,7 @@ public class VoiceService extends Service {
     private android.os.PowerManager.WakeLock cpuLock;
     private Kws kws;
     private volatile long wakeAt = 0;
+    private volatile long wakeWindow = WAKE_WINDOW_MS;
 
     static void log(String s) {
         String t = new java.text.SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(new java.util.Date());
@@ -315,7 +317,7 @@ public class VoiceService extends Service {
             // 不做"漏检若干次就放行"的旁路 —— 那等于退回旧方案，电视台词会漏进来。
             boolean woke = true;
             if (kwsReady && kws != null && kws.isReady()) {
-                boolean inWindow = System.currentTimeMillis() - wakeAt < WAKE_WINDOW_MS;
+                boolean inWindow = System.currentTimeMillis() - wakeAt < wakeWindow;
                 if (inWindow) {
                     woke = true;
                 } else if (kws.hit(toFloats(audioData))) {
@@ -380,6 +382,16 @@ public class VoiceService extends Service {
             return;
         }
 
+        // 多轮澄清：反问一句，并把免喊窗口拉长，老人直接回答“第二个”就行
+        if ("clarify".equals(action)) {
+            // 反问之后老人会直接回答“第二个”，免喊窗口从现在重新计时
+            wakeAt = System.currentTimeMillis();
+            wakeWindow = CLARIFY_MS;
+            Overlay.show(this, reply.isEmpty() ? "你是想看哪一个？" : reply, text);
+            speak(reply);
+            return;
+        }
+
         // 纯播报类：只出声 + 弹层，不动画面（也不需要 FongMi 在跑）
         if ("wake_only".equals(action)) {
             Overlay.show(this, reply.isEmpty() ? "我在" : reply, "请说指令");
@@ -401,6 +413,7 @@ public class VoiceService extends Service {
             return;
         }
 
+        wakeWindow = WAKE_WINDOW_MS;
         Overlay.show(this, reply.isEmpty() ? text : reply, text);
         exec(this, j, sp);
     }
@@ -419,24 +432,40 @@ public class VoiceService extends Service {
      */
     static void exec(Context ctx, JSONObject j, SharedPreferences p) throws Exception {
         String reply = j.optString("reply", "");
-        int port = port(ctx, p);
         JSONArray steps = j.optJSONArray("steps");
-        if (port <= 0) {
-            log("找不到 FongMi，请先打开影视 App");
-            if (ctx instanceof VoiceService) {
-                ((VoiceService) ctx).speak("播放软件没开，我先开一下");
-                Overlay.show(ctx, "播放软件没开", "正在打开影视");
-            }
-            openFongMi(ctx, 0);
-            return;
-        }
-        AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
-
         if (steps == null || steps.length() == 0) {
             log("服务端没有下发步骤");
             return;
         }
-        wakeScreen(ctx);
+        JSONObject first = steps.optJSONObject(0);
+        boolean onlyHome = steps.length() == 1 && first != null
+                && "home".equals(first.optString("op", ""));
+        int port = port(ctx, p);
+        boolean launched = false;
+        if (port <= 0) {
+            // 影视被系统回收时不能把指令丢掉：拉起后等端口就绪，再把步骤重放一遍
+            log("影视没就绪，拉起后等它");
+            if (ctx instanceof VoiceService) {
+                ((VoiceService) ctx).speak("播放软件没开，我先开一下");
+                Overlay.show(ctx, "正在打开影视", "稍等一下");
+            }
+            bringFront(ctx);
+            launched = true;
+            for (int i = 0; i < 14 && port <= 0; i++) {
+                sleep(500);
+                port = port(ctx, p);
+            }
+            if (port <= 0) {
+                log("等不到影视就绪，指令放弃");
+                return;
+            }
+            log("影视已就绪，重放指令");
+        }
+        AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+
+        boolean wakeNeeded = !isScreenOn(ctx) || isLocked(ctx);
+        // 亮屏/解锁与"把影视带到前面"合并成一次中继，避免两次启动互相打断
+        if (wakeNeeded) wakeScreen(ctx, !onlyHome);
         for (int i = 0; i < steps.length(); i++) {
             JSONObject st = steps.optJSONObject(i);
             if (st == null) continue;
@@ -516,22 +545,69 @@ public class VoiceService extends Service {
         }
     }
 
-    /** 关屏状态下收到指令时点亮屏幕；不需要锁屏密码时直接亮。 */
-    private static void wakeScreen(Context ctx) {
+    private static boolean isScreenOn(Context ctx) {
         try {
             android.os.PowerManager pm = (android.os.PowerManager)
                     ctx.getSystemService(Context.POWER_SERVICE);
-            if (pm == null) return;
-            @SuppressWarnings("deprecation")
-            android.os.PowerManager.WakeLock wl = pm.newWakeLock(
-                    android.os.PowerManager.SCREEN_BRIGHT_WAKE_LOCK
-                            | android.os.PowerManager.ACQUIRE_CAUSES_WAKEUP
-                            | android.os.PowerManager.ON_AFTER_RELEASE, "voiceremote:cmd");
-            wl.acquire(5000);
-            wl.release();
+            if (pm == null) return true;
+            if (Build.VERSION.SDK_INT >= 20) return pm.isInteractive();
+            return true;
         } catch (Exception e) {
-            Log.w(TAG, "wake fail " + e);
+            return true;
         }
+    }
+
+    private static boolean isLocked(Context ctx) {
+        try {
+            android.app.KeyguardManager km = (android.app.KeyguardManager)
+                    ctx.getSystemService(Context.KEYGUARD_SERVICE);
+            return km != null && km.isKeyguardLocked();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * 锁屏亮屏：走透明 RelayActivity，带 showWhenLocked + turnScreenOn，
+     * 并请求解除锁屏（无密码的机器直接进桌面）。这是小度同款的系统路径。
+     * 屏幕全黑时先用旧 wakelock 把屏点亮，再让中继解掉锁屏。
+     * front=true 时顺带把影视带到前台（锁屏刚解开时桌面会盖住它）。
+     */
+    private static void wakeScreen(Context ctx, boolean front) {
+        if (!isScreenOn(ctx)) {
+            try {
+                android.os.PowerManager pm = (android.os.PowerManager)
+                        ctx.getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    @SuppressWarnings("deprecation")
+                    android.os.PowerManager.WakeLock wl = pm.newWakeLock(
+                            android.os.PowerManager.SCREEN_BRIGHT_WAKE_LOCK
+                                    | android.os.PowerManager.ACQUIRE_CAUSES_WAKEUP
+                                    | android.os.PowerManager.ON_AFTER_RELEASE, "voiceremote:cmd");
+                    wl.acquire(3000);
+                    wl.release();
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "wake fail " + e);
+            }
+        }
+        try {
+            Intent i = new Intent(ctx, RelayActivity.class);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+            if (front) i.putExtra("fongmi", true);
+            ctx.startActivity(i);
+            sleep(front ? 620 : 320);
+        } catch (Exception e) {
+            Log.w(TAG, "relay fail " + e);
+            if (front) openFongMi(ctx, 0);
+        }
+    }
+
+    /** 把影视带到前台（等价于一次带 front 的亮屏中继）。 */
+    private static void bringFront(Context ctx) {
+        wakeScreen(ctx, true);
     }
 
 
