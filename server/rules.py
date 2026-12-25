@@ -101,6 +101,8 @@ DEFAULTS = {
         "home": "回主页", "none": "没听清", "cast": "好的，正在播放",
         "notfound": "没找到这个节目",
         "nothing_playing": "现在没在放，你想看什么",
+        "recommend": "找个好看的",
+        "recommend_none": "这会儿没找到能放的，等会儿再试",
         "cancel": "",
         "clarify_lost": "没听清，你再说一遍",
         "resume_live": "继续",
@@ -248,6 +250,34 @@ def strip_wake(text, client=None):
     if client and win > 0 and (time.time() - _wake_state.get(client, 0)) < win:
         return t, True, False
     return t, False, False
+
+
+def strip_all_prefix(text):
+    """连续剥掉句首的唤醒词，返回 (剩余, 剥了几次)。
+
+    老人常连喊两遍（"小团小团小团"），只剥一次会剩个"小团"，
+    它会被模糊匹配成"暂停"之类的指令。
+    """
+    cfg = load()
+    t = _flat(text)
+    n = 0
+    while t:
+        hit = ""
+        for v in _variants(cfg):
+            fv = _flat(v)
+            if fv and t.startswith(fv):
+                hit = fv
+                break
+        if not hit:
+            break
+        t = t[len(hit):]
+        n += 1
+    return t, n
+
+
+def wake_variants():
+    """所有唤醒词及其变体（长词优先），供服务端做残留判定。"""
+    return _variants(load())
 
 
 def is_wake_only(text):
