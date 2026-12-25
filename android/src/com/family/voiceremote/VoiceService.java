@@ -11,6 +11,7 @@ import android.content.SharedPreferences;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioRecord;
+import android.media.MediaPlayer;
 import android.media.MediaRecorder;
 import android.os.Build;
 import android.os.IBinder;
@@ -22,6 +23,8 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
@@ -48,7 +51,7 @@ public class VoiceService extends Service {
     private static final int MAX_RECORD_MS = 6000;      // 单句上限
     private static final int PREROLL_MS = 260;          // 前置缓冲，避免吃掉首字
     private static final long COOLDOWN_MS = 900;        // 两次识别最小间隔
-    private static final long WAKE_WINDOW_MS = 9000;    // 唤醒后这段时间内不用再喊
+    private static final long WAKE_WINDOW_MS = 6500;    // 唤醒后等指令的时间，超时自动取消（对齐小度）
     private static final long CLARIFY_MS = 18000;       // 反问后等老人回答，窗口放宽
 
     public static volatile boolean RUNNING = false;
@@ -67,6 +70,32 @@ public class VoiceService extends Service {
     private Kws kws;
     private volatile long wakeAt = 0;
     private volatile long wakeWindow = WAKE_WINDOW_MS;
+    private volatile long quietUntil = 0;          // 播报期间不收音，避免把自己的声音当指令
+    private android.media.MediaPlayer mp;
+    private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
+
+    /** 唤醒后一直没听到指令：像小度一样超时自动取消，不出声。 */
+    private final Runnable wakeTimeout = new Runnable() {
+        @Override
+        public void run() {
+            long idle = System.currentTimeMillis() - wakeAt;
+            if (idle < wakeWindow) {
+                ui.postDelayed(this, wakeWindow - idle + 60);
+                return;
+            }
+            wakeAt = 0;
+            wakeWindow = WAKE_WINDOW_MS;
+            Overlay.dismiss();
+            STATUS = "监听中（等唤醒词）";
+            log("唤醒后没听到指令，已自动取消");
+        }
+    };
+
+    private void armWakeTimeout() {
+        ui.removeCallbacks(wakeTimeout);
+        long left = wakeWindow - (System.currentTimeMillis() - wakeAt);
+        if (left > 200) ui.postDelayed(wakeTimeout, left + 60);
+    }
 
     static void log(String s) {
         String t = new java.text.SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(new java.util.Date());
@@ -170,8 +199,16 @@ public class VoiceService extends Service {
         RUNNING = false;
         STATUS = "已停止";
         log("服务停止");
+        ui.removeCallbacks(wakeTimeout);
         releaseRecorder();
         releaseCpuLock();
+        if (mp != null) {
+            try {
+                mp.release();
+            } catch (Exception ignored) {
+            }
+            mp = null;
+        }
         if (tts != null) {
             tts.stop();
             tts.shutdown();
@@ -242,8 +279,8 @@ public class VoiceService extends Service {
         }
         kws = new Kws();
         boolean kwsReady = kws.init(this);
-        STATUS = kwsReady ? "监听中（喊小团小团）" : "监听中（免唤醒）";
-        log(kwsReady ? "本地唤醒已启用" : "本地唤醒不可用，由服务端判断");
+        STATUS = kwsReady ? "监听中（等唤醒词）" : "监听中";
+        log(kwsReady ? "本地唤醒已启用" : "本地唤醒不可用，改由服务端按唤醒词判断");
 
         short[] buf = new short[bufSize];
         ByteArrayOutputStream cur = null;
@@ -266,6 +303,17 @@ public class VoiceService extends Service {
             int n = recorder.read(buf, 0, buf.length);
             if (n <= 0) {
                 sleep(20);
+                continue;
+            }
+            // 正在播报：这段音频是我们自己的声音，不能当指令收（否则会自我唤醒）
+            if (System.currentTimeMillis() < quietUntil) {
+                if (active) {
+                    active = false;
+                    cur = null;
+                    speechMs = 0;
+                    silenceMs = 0;
+                    preLen = 0;
+                }
                 continue;
             }
             double rms = rms(buf, n);
@@ -307,25 +355,25 @@ public class VoiceService extends Service {
             speechMs = 0;
             silenceMs = 0;
             preLen = 0;
-            STATUS = "监听中（免唤醒）";
+            STATUS = kwsReady ? "监听中（等唤醒词）" : "监听中";
 
             if (!usable) continue;
             if (System.currentTimeMillis() - lastFire < COOLDOWN_MS) continue;
             lastFire = System.currentTimeMillis();
 
-            // 本地唤醒门控：严格只认 KWS 命中的"小团小团"，命中后 9 秒内免再喊。
-            // 不做"漏检若干次就放行"的旁路 —— 那等于退回旧方案，电视台词会漏进来。
-            boolean woke = true;
+            // 本地唤醒门控：只认 KWS 命中的「小团小团」，命中后一段时间内免再喊。
+            // KWS 不可用时把 X-Wake 置 0，交回服务端按句首唤醒词判断。
+            boolean woke = false;
             if (kwsReady && kws != null && kws.isReady()) {
                 boolean inWindow = System.currentTimeMillis() - wakeAt < wakeWindow;
                 if (inWindow) {
                     woke = true;
                 } else if (kws.hit(toFloats(audioData))) {
                     wakeAt = System.currentTimeMillis();
+                    wakeWindow = WAKE_WINDOW_MS;
+                    armWakeTimeout();
                     woke = true;
                     log("听到唤醒词");
-                } else {
-                    woke = false;
                 }
                 if (!woke) continue;
             }
@@ -336,7 +384,7 @@ public class VoiceService extends Service {
             } catch (Exception e) {
                 log("处理失败: " + e);
             }
-            STATUS = kwsReady ? "监听中（喊小团小团）" : "监听中（免唤醒）";
+            STATUS = kwsReady ? "监听中（等唤醒词）" : "监听中";
         }
         releaseRecorder();
     }
@@ -354,11 +402,11 @@ public class VoiceService extends Service {
             resp = post(host, "/voice", pcm, "application/octet-stream", state, woke);
         } catch (java.net.SocketTimeoutException te) {
             log("服务端超时");
-            speakFail("网络有点慢，再说一遍", "响应超时", host);
+            if (woke) speakFail("网络有点慢，再说一遍", "响应超时", host);
             return;
         } catch (Exception e) {
             log("连不上服务端: " + e);
-            speakFail("网络好像断了，等一下再喊", "连不上服务器", host);
+            if (woke) speakFail("网络好像断了，等一下再喊", "连不上服务器", host);
             return;
         }
 
@@ -367,15 +415,19 @@ public class VoiceService extends Service {
             j = new JSONObject(resp);
         } catch (Exception e) {
             log("返回格式异常: " + resp);
-            speakFail("服务出了点问题，等一下再喊", "返回格式异常", host);
+            if (woke) speakFail("服务出了点问题，等一下再喊", "返回格式异常", host);
             return;
         }
 
         String text = j.optString("text", "");
         String action = j.optString("action", "none");
         String reply = j.optString("reply", "");
+        String via = j.optString("via", "");
         long cost = System.currentTimeMillis() - t0;
         log("听: " + text + " -> " + action + "（" + cost + "ms）");
+
+        // 没唤醒就不出声：电视里的说话、厨房的动静都不该换来一句「没听清」
+        if ("no-wake".equals(via)) return;
 
         if (text.isEmpty()) {
             speakFail(reply.isEmpty() ? "没听清，再说一遍" : reply, "没识别到内容", "");
@@ -387,6 +439,7 @@ public class VoiceService extends Service {
             // 反问之后老人会直接回答“第二个”，免喊窗口从现在重新计时
             wakeAt = System.currentTimeMillis();
             wakeWindow = CLARIFY_MS;
+            armWakeTimeout();
             Overlay.show(this, reply.isEmpty() ? "你是想看哪一个？" : reply, text);
             speak(reply);
             return;
@@ -413,14 +466,17 @@ public class VoiceService extends Service {
             return;
         }
 
+        // 执行完一句：对话窗口从现在重新计时，老人可以接着补一句，不用再喊唤醒词
+        wakeAt = System.currentTimeMillis();
         wakeWindow = WAKE_WINDOW_MS;
+        armWakeTimeout();
         Overlay.show(this, reply.isEmpty() ? text : reply, text);
         exec(this, j, sp);
     }
 
     /** 异常时既出声又弹层，让老人知道发生了什么。 */
     private void speakFail(String say, String sub, String detail) {
-        STATUS = "监听中（免唤醒）";
+        STATUS = "监听中（等唤醒词）";
         Overlay.show(this, say, detail == null || detail.isEmpty() ? sub : detail);
         speak(say);
     }
@@ -520,9 +576,83 @@ public class VoiceService extends Service {
         if (ctx instanceof VoiceService) ((VoiceService) ctx).speak(reply);
     }
 
+    /**
+     * 播报：优先用网关合成的小度音色（更像小度），拿不到再退回系统 TTS。
+     * 播报期间把收音屏蔽掉，否则自己的声音会被当成新指令（自我唤醒）。
+     */
     private void speak(String s) {
+        if (s == null || s.isEmpty()) return;
+        final String text = s;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                File f = null;
+                try {
+                    String host = sp.getString("server", "192.168.1.204:3070").trim();
+                    f = fetchTts(host, text);
+                } catch (Exception ignored) {
+                }
+                final File file = f;
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (file != null && play(file)) return;
+                        fallbackTts(text);
+                    }
+                });
+            }
+        }, "tts").start();
+    }
+
+    /** 从网关取合成好的 mp3；本地已缓存就直接用，避免每次都等网络。 */
+    private File fetchTts(String host, String text) {
+        try {
+            File dir = new File(getCacheDir(), "tts");
+            if (!dir.exists() && !dir.mkdirs()) return null;
+            File f = new File(dir, Integer.toHexString(text.hashCode()) + ".mp3");
+            if (f.isFile() && f.length() > 512) return f;
+            String url = (host.startsWith("http") ? host : "http://" + host)
+                    + "/tts?text=" + URLEncoder.encode(text, "UTF-8");
+            byte[] body = httpGetBytes(url, 6000);
+            if (body == null || body.length < 512) return null;
+            FileOutputStream out = new FileOutputStream(f);
+            out.write(body);
+            out.flush();
+            out.close();
+            return f;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private boolean play(File f) {
+        try {
+            if (mp != null) {
+                try {
+                    mp.release();
+                } catch (Exception ignored) {
+                }
+                mp = null;
+            }
+            mp = new MediaPlayer();
+            mp.setAudioStreamType(AudioManager.STREAM_MUSIC);
+            mp.setDataSource(f.getAbsolutePath());
+            mp.prepare();
+            int ms = mp.getDuration();
+            quietUntil = System.currentTimeMillis() + Math.max(1400, ms + 450);
+            mp.start();
+            return true;
+        } catch (Exception e) {
+            log("播报失败: " + e);
+            return false;
+        }
+    }
+
+    /** 网关不通时的兜底（系统 TTS，音色不如小度）。 */
+    private void fallbackTts(String s) {
         if (tts == null || s == null || s.isEmpty()) return;
         try {
+            quietUntil = System.currentTimeMillis() + 700 + s.length() * 240L;
             tts.speak(s, TextToSpeech.QUEUE_FLUSH, null, "vr");
         } catch (Exception ignored) {
         }
@@ -627,6 +757,28 @@ public class VoiceService extends Service {
             return bo.toString("UTF-8");
         } catch (Exception e) {
             return "";
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /** 取原始字节（合成好的 mp3 用）。 */
+    private static byte[] httpGetBytes(String url, int timeoutMs) {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(url).openConnection();
+            c.setConnectTimeout(timeoutMs);
+            c.setReadTimeout(timeoutMs);
+            if (c.getResponseCode() >= 400) return null;
+            InputStream in = c.getInputStream();
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] b = new byte[8192];
+            int r;
+            while ((r = in.read(b)) > 0) bo.write(b, 0, r);
+            in.close();
+            return bo.toByteArray();
+        } catch (Exception e) {
+            return null;
         } finally {
             if (c != null) c.disconnect();
         }
@@ -769,9 +921,25 @@ public class VoiceService extends Service {
         }
     }
 
+    /**
+     * 影视 App 的包名。改过包名的版本优先，原版兜底，两种都能用。
+     */
+    static final String[] TV_PKGS = {"com.family.hometv.app", "com.fongmi.android.tv"};
+
+    static Intent tvIntent(android.content.pm.PackageManager pm) {
+        for (String p : TV_PKGS) {
+            try {
+                Intent i = pm.getLaunchIntentForPackage(p);
+                if (i != null) return i;
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
+    }
+
     private static void openFongMi(Context ctx, int port) {
         try {
-            Intent i = ctx.getPackageManager().getLaunchIntentForPackage("com.fongmi.android.tv");
+            Intent i = tvIntent(ctx.getPackageManager());
             if (i == null) {
                 log("未安装影视 App");
                 return;
