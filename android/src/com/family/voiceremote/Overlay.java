@@ -54,9 +54,22 @@ final class Overlay {
     private static boolean holding = false;
     /** 播报预计结束时刻（由 VoiceService 在真正起播时写入）。 */
     private static volatile long speechUntil = 0;
-    private static long askedAt = 0;
-    /** 每弹一张新卡片 +1：延迟收起的任务发现变了就作废，避免收掉新的一轮。 */
-    private static int gen = 0;
+    /**
+     * 当前排着的「收起链」只允许有一条。
+     *
+     * 之前用「代次 + 多个定时器」，看似防串台，实际有两个坑：
+     *   1) hideAfterSpeech 常常紧跟在 show() 后面调用，而 show 是 post 到 UI 线程的，
+     *      代次还没 +1，任务一比对就误判成「过期」，卡片反而不收了；
+     *   2) 多条链同时存在时，旧的会收掉新一轮的卡片。
+     * 现在统一成一条链：每次 render / 重新排收起，先 cancel 旧的，再挂新的。
+     * 谁最后动过卡片，就由谁决定它什么时候收。
+     */
+    private static Runnable hideChain;
+    /**
+     * 轮次编号：每弹一张新卡片 / 收一次卡片 +1。
+     * 延时收起必须绑定轮次，否则「上一轮的收起到点」会把老人刚喊出来的新一轮收掉。
+     */
+    private static int round = 0;
     private static int frame = 0;
 
     // 逐字浮现用的状态
@@ -64,12 +77,31 @@ final class Overlay {
     private static int typed = 0;
     private static Runnable typeTask;
 
-    private static final Runnable hideTask = new Runnable() {
-        @Override
-        public void run() {
-            hideNow();
+    private static void cancelHideChain() {
+        if (hideChain != null) {
+            ui.removeCallbacks(hideChain);
+            hideChain = null;
         }
-    };
+    }
+
+    /** 挂一条「到点就收」的链（先把旧的撤掉）。 */
+    private static void scheduleHide(long delayMs) {
+        scheduleHide(delayMs, round);
+    }
+
+    private static void scheduleHide(long delayMs, final int round0) {
+        cancelHideChain();
+        final Runnable fire = new Runnable() {
+            @Override
+            public void run() {
+                hideChain = null;
+                if (round0 != round) return;    // 这一轮已经过去了，别收新卡片
+                hideNow();
+            }
+        };
+        hideChain = fire;
+        ui.postDelayed(fire, Math.max(200, delayMs));
+    }
 
     /** 处理中的跳动省略号：一眼能看出「在办，不是没听到」。 */
     private static final Runnable dotTask = new Runnable() {
@@ -127,20 +159,25 @@ final class Overlay {
      *
      * 播报是异步的（要先去网关取 mp3），调用时 quietUntil 可能还是 0，
      * 所以要等它被设上再按「播报结束 + 400ms」收，避免卡片先没了声音还在响。
-     * 用 gen 防串台：等待期间如果又弹了新卡片（新的一轮），这次收起就作废。
+     *
+     * 只用在「说完就完事」的场景（执行完操作、说没事了）；
+     * 老人可能还要接话的（反问、没找到、报错）一律用 showHold，由唤醒超时来收。
      */
     static void hideAfterSpeech(final long quietUntil, final long maxMs) {
-        askedAt = System.currentTimeMillis();
         ui.post(new Runnable() {
-            /** 第一次执行时记下卡片代号（此时本轮 render 已经跑完，FIFO 保证）。 */
-            private int myGen = -1;
+            private final long asked = System.currentTimeMillis();
+            /** 首次执行时绑定当时轮次（render 在同一 UI 队列里先跑，此处已是稳定状态）。 */
+            private int myRound = -1;
 
             @Override
             public void run() {
                 try {
-                    if (myGen < 0) myGen = gen;
-                    if (myGen != gen) return;          // 期间弹了新卡片，这次收起作废
-                    if (holding) return;               // 等老人回答，不收
+                    if (myRound < 0) myRound = round;
+                    if (myRound != round) return;              // 已经换了新一轮，作废
+                    // 等老人接话的卡片：这里直接不管，但绝不能 cancelHideChain ——
+                    // 那条链是 showHold 的 45 秒兜底，撤掉的话一旦唤醒超时也没触发，
+                    // 卡片就永远挂着了（正是我们要修的 bug）。
+                    if (holding) return;
                     long now = System.currentTimeMillis();
                     long cur = speechUntil;
                     long delay;
@@ -148,17 +185,55 @@ final class Overlay {
                         delay = cur - now + 400;       // 正在播：播完再收
                     } else if (cur > 0) {
                         delay = 900;                   // 早就播完了：稍等就收
-                    } else if (now - askedAt < 6000) {
+                    } else if (now - asked < 6000) {
                         // 播报还没起（mp3 还在路上）：250ms 后再看一次，最多等 6 秒
                         ui.postDelayed(this, 250);
                         return;
                     } else {
-                        delay = 1200;
+                        delay = 1200;                  // 一直没播（TTS 失败）：别一直挂着
                     }
                     if (delay > maxMs) delay = maxMs;
                     if (delay < 800) delay = 800;
-                    ui.removeCallbacks(hideTask);
-                    ui.postDelayed(hideTask, delay);
+                    scheduleHide(delay, myRound);
+                } catch (Exception ignored) {
+                }
+            }
+        });
+    }
+
+    /**
+     * 「本轮已结束」：立刻收卡片（并通知 VoiceService 清掉免唤醒窗口）。
+     *
+     * 与 hideNow 完全一致；保留单独的名字，让「唤醒超时」这类调用点读起来更清楚。
+     */
+    static void endRound() {
+        hideNow();
+    }
+
+    /**
+     * 收起卡片 = 本轮对话结束（这是用户定死的规则：
+     * 「弹窗关闭后必须重新唤醒才进下一轮」）。
+     *
+     * 会通知 VoiceService 清窗口（onClosed 里还有一道「刚唤醒保护」）。
+     */
+    static void hideNow() {
+        ui.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    boolean wasVisible = card != null && card.getVisibility() == View.VISIBLE;
+                    thinking = false;
+                    holding = false;
+                    round++;
+                    cancelHideChain();
+                    ui.removeCallbacks(dotTask);
+                    ui.removeCallbacks(typeTask);
+                    speechUntil = 0;
+                    if (card != null) card.setVisibility(View.GONE);
+                    if (wasVisible) {
+                        Runnable cb = onClosed;
+                        if (cb != null) cb.run();
+                    }
                 } catch (Exception ignored) {
                 }
             }
@@ -172,33 +247,6 @@ final class Overlay {
         if (ms < 4200) ms = 4200;
         if (ms > 12000) ms = 12000;
         return ms;
-    }
-
-    /**
-     * 本轮结束，收起卡片。
-     * 收起后本轮对话即告结束，必须重新喊唤醒词。
-     */
-    static void hideNow() {
-        ui.post(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    boolean wasVisible = card != null && card.getVisibility() == View.VISIBLE;
-                    thinking = false;
-                    holding = false;
-                    gen++;                    // 让还在轮询的 hideAfterSpeech 作废
-                    ui.removeCallbacks(dotTask);
-                    ui.removeCallbacks(hideTask);
-                    ui.removeCallbacks(typeTask);
-                    if (card != null) card.setVisibility(View.GONE);
-                    if (wasVisible) {
-                        Runnable cb = onClosed;
-                        if (cb != null) cb.run();
-                    }
-                } catch (Exception ignored) {
-                }
-            }
-        });
     }
 
     /** 卡片当前是否可见 = 本轮对话是否还活着。 */
@@ -237,8 +285,8 @@ final class Overlay {
                     build(app);
                     if (mainText == null) return;
 
-                    // 新的一轮：旧卡片留下的延迟收起任务全部作废
-                    gen++;
+                    // 新的一轮：轮次 +1，上一轮的延时收起自动作废
+                    round++;
                     speechUntil = 0;           // 新一轮的播报还没开始
                     holding = hold;
                     boolean hasSub = sub != null && !sub.isEmpty();
@@ -268,8 +316,8 @@ final class Overlay {
                         playIn();
                     }
                     // 兜底收起：哪怕调用方忘了收，到点也会自己消失
-                    ui.removeCallbacks(hideTask);
-                    if (autoHideMs > 0) ui.postDelayed(hideTask, autoHideMs);
+                    if (autoHideMs > 0) scheduleHide(autoHideMs);
+                    else cancelHideChain();
                 } catch (Exception ignored) {
                     // 权限被撤、系统限制等情况静默失败
                 }
