@@ -1954,17 +1954,107 @@ TVBOX_JSON = {
 TTS_DIR = os.path.join(DATA_DIR, "tts")
 _tts_lock = threading.Lock()
 
+# ---- 本地合成通道（sherpa-onnx + 中文 VITS 模型）----
+# 为什么要这条通道：edge-tts 是走微软云的长连接，实测单句 2~7 秒、偶发 20 秒超时。
+# 老人说完话到听见回应等 2 秒以上就会以为没反应；超时那次还会退回系统 TTS
+# （音色不对）。本地合成是纯 CPU 推理，几十毫秒出结果，且音色永远一致。
+TTS_LOCAL_DIR = os.environ.get("TTS_LOCAL_DIR", os.path.join(DATA_DIR, "tts2"))
+_tts_local = {"obj": None, "tried": False, "ok": False}
+
+
+def _tts_local_engine():
+    """惰性加载本地 TTS 引擎；不可用返回 None（不影响 edge-tts 通道）。"""
+    if _tts_local["tried"]:
+        return _tts_local["obj"]
+    _tts_local["tried"] = True
+    try:
+        import sherpa_onnx as so
+
+        model = os.path.join(TTS_LOCAL_DIR, "model.onnx")
+        lexicon = os.path.join(TTS_LOCAL_DIR, "lexicon.txt")
+        tokens = os.path.join(TTS_LOCAL_DIR, "tokens.txt")
+        for p in (model, tokens):
+            # tokens.txt 只有几百字节，别用 1KB 门槛把正常文件判成缺失
+            if not os.path.isfile(p) or os.path.getsize(p) < 100:
+                print("[tts] local model missing: %s" % p, flush=True)
+                return None
+        t0 = time.time()
+        cfg = so.OfflineTtsConfig(
+            model=so.OfflineTtsModelConfig(
+                vits=so.OfflineTtsVitsModelConfig(
+                    model=model, tokens=tokens, lexicon=lexicon, dict_dir=""),
+                num_threads=2, debug=False),
+            rule_fsts="", max_num_sentences=1)
+        obj = so.OfflineTts(cfg)
+        _tts_local["obj"] = obj
+        _tts_local["ok"] = True
+        print("[tts] local engine ready %.2fs" % (time.time() - t0,), flush=True)
+        return obj
+    except Exception as e:  # noqa: BLE001
+        print("[tts] local engine unavailable %r" % (e,), flush=True)
+        return None
+
+
+def _tts_local_wav(text, path):
+    """本地合成到 wav；成功返回 True。"""
+    eng = _tts_local_engine()
+    if eng is None:
+        return False
+    try:
+        import wave
+
+        audio = eng.generate(text, sid=0, speed=1.0)
+        n = len(audio.samples)
+        sr = audio.sample_rate
+        if n <= 0 or sr <= 0:
+            return False
+        with wave.open(path + ".part", "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(sr)
+            buf = bytearray(n * 2)
+            for i, v in enumerate(audio.samples):
+                s = int(max(-1.0, min(1.0, v)) * 32767)
+                buf[i * 2] = s & 0xFF
+                buf[i * 2 + 1] = (s >> 8) & 0xFF
+            w.writeframes(bytes(buf))
+        os.replace(path + ".part", path)
+        return True
+    except Exception as e:  # noqa: BLE001
+        print("[tts] local synth err %r" % (e,), flush=True)
+        try:
+            if os.path.isfile(path + ".part"):
+                os.remove(path + ".part")
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
 
 def tts_mp3(text, retries=2):
-    """合成一句话成 mp3。
+    """合成一句话成音频文件，返回路径。
 
-    为什么要重试：微软 edge-tts 偶发超时/断连，一次失败就退到系统 TTS 的话，
+    两条通道，优先本地：
+      1) sherpa-onnx + 中文 VITS：几十毫秒，音色稳定，不依赖外网；
+      2) edge-tts 晓晓：本地模型没装/失败时才用，带重试。
+    端上的 MediaPlayer 能直接播 wav，所以本地通道输出 .wav 不改后缀约定 —— 
+    统一缓存成 .mp3 名字会有解码歧义，这里按实际格式给后缀。
+    为什么要重试：微软合成偶发超时/断连，一次失败就退到系统 TTS 的话，
     老人会听到「不是小度那个声音」（用户反馈的「有几次音色不对」就是这里）。
-    重试 2 次（共 3 次尝试）再放弃，能挡掉绝大多数偶发失败。
     """
     os.makedirs(TTS_DIR, exist_ok=True)
     voice = (rules.load().get("tts_voice") or "zh-CN-XiaoxiaoNeural").strip()
     rate = (rules.load().get("tts_rate") or "+0%").strip()
+
+    # ---- 通道 1：本地 ----
+    h = hashlib.md5(("local|%s" % text).encode("utf-8")).hexdigest()
+    lpath = os.path.join(TTS_DIR, h + ".wav")
+    if os.path.isfile(lpath) and os.path.getsize(lpath) > 512:
+        return lpath
+    if _tts_local_engine() is not None and _tts_local_wav(text, lpath):
+        _tts_trim()
+        return lpath
+
+    # ---- 通道 2：edge-tts ----
     key = "%s|%s|%s" % (voice, rate, text)
     path = os.path.join(TTS_DIR, hashlib.md5(key.encode("utf-8")).hexdigest() + ".mp3")
     if os.path.isfile(path) and os.path.getsize(path) > 512:
@@ -1999,14 +2089,18 @@ def tts_mp3(text, retries=2):
                 time.sleep(0.6 * (attempt + 1))
         if last is not None:
             raise last
+    _tts_trim()
+    return path
+
+
+def _tts_trim(keep=300):
     try:
         files = sorted((os.path.join(TTS_DIR, f) for f in os.listdir(TTS_DIR)),
                        key=os.path.getmtime)
-        for f in files[:-300]:
+        for f in files[:-keep]:
             os.remove(f)
     except Exception:  # noqa: BLE001
         pass
-    return path
 
 
 # ---------------------------------------------------------------- 下载页
@@ -2238,7 +2332,10 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:  # noqa: BLE001
                 print("[tts] read %r" % (e,), flush=True)
                 return self._send({"err": "tts"}, 500)
-            return self._send(body, ctype="audio/mpeg")
+            # 本地通道产出 wav、edge 通道产出 mp3：Content-Type 必须按实际格式给，
+            # 否则 MediaPlayer 可能猜错容器直接播不出来（表现是"没声音"）。
+            ctype = "audio/wav" if path.endswith(".wav") else "audio/mpeg"
+            return self._send(body, ctype=ctype)
         if u.path == "/phrases":
             # APK 缓存这份话术；网络断了就拿不到服务端时用它兜底播报
             keys = ("net_slow", "net_down", "server_err", "asr_empty",
