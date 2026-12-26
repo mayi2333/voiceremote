@@ -1721,7 +1721,7 @@ def warm_tts():
         ok = False
         for attempt in range(2):
             try:
-                tts_mp3(t)
+                tts_mp3(t, fallback=False)
                 ok = True
                 break
             except Exception as e:  # noqa: BLE001
@@ -2100,10 +2100,9 @@ TVBOX_JSON = {
 
 
 # ---------------------------------------------------------------- 语音合成（小度音色）
-# 用小度最接近的「晓晓」音色把播报语合成 mp3，端上直接播放，
-# 比系统自带 TTS 更像小度。同一句话只合成一次，缓存在 DATA_DIR/tts。
+# 主路 edge-tts 晓晓 +8%（最自然，1.2~1.6 秒）；超时/断网时用本地 ZipVoice 克隆晓晓兜底。
+# 同一句话只合成一次，缓存在 DATA_DIR/tts。
 TTS_DIR = os.path.join(DATA_DIR, "tts")
-_tts_lock = threading.Lock()
 
 # ---- 本地合成通道（sherpa-onnx + 中文 VITS 模型）----
 # 为什么要这条通道：edge-tts 是走微软云的长连接，实测单句 2~7 秒、偶发 20 秒超时。
@@ -2181,79 +2180,100 @@ def _tts_local_wav(text, path):
         return False
 
 
-# ---------------------------------------------------------------- Kokoro 通道（更像晓晓的嗓音）
-# Kokoro-82M v1.1-zh：Apache-2.0 开源、103 个中文音色（3~57 女声 zf_、58~102 男声 zm_）。
-# 音色比 zh-ll 那种 VITS 更接近现代神经网络音色（也就是晓晓那种"顺滑"的听感）。
-# 代价是慢：单句 2.5~3.5 秒（zh-ll 只要 0.2~0.8 秒）。
-# 所以策略是：常用语开机就预合成进缓存（之后 0.01 秒命中），只有动态句子才现场合成；
-# 动态句走 Kokoro，失败/超时再退 zh-ll。
-KOKORO_DIR = os.environ.get("KOKORO_DIR", os.path.join(DATA_DIR, "tts3"))
-_kokoro = {"obj": None, "tried": False}
-KOKORO_SID = int(os.environ.get("KOKORO_SID", "25"))   # 女声，基频 229Hz（接近晓晓）
-KOKORO_SPEED = float(os.environ.get("KOKORO_SPEED", "1.15"))
+# ---------------------------------------------------------------- ZipVoice 通道（晓晓音色克隆，兜底）
+# ZipVoice-Distill int8（小米，Apache-2.0，约 180MB）+ vocos 24kHz 声码器。
+# 参考音是晓晓 +8% 的 1.45 秒原声（DATA_DIR/tts4/ref_short.wav），合成出来就是晓晓那个嗓音。
+# 代价是慢：2 核网关上一句约 4~5 秒（2 步）/ 6~8 秒（4 步）。
+# 所以它只做 edge-tts 的兜底：edge 正常时 1.3 秒出结果，根本走不到这里；
+# 只有 edge 超时/断网时才用，且用 2 步（快一倍；兜底场景音质略降可接受）。
+ZV_DIR = os.environ.get("ZV_DIR", os.path.join(DATA_DIR, "tts4"))
+ZV_STEPS = int(os.environ.get("ZV_STEPS", "2"))
+ZV_SPEED = float(os.environ.get("ZV_SPEED", "1.0"))
+ZV_PROMPT = os.environ.get("ZV_PROMPT", "没找到蜡笔小新")
+ZV_REF = os.environ.get("ZV_REF", os.path.join(ZV_DIR, "ref_short.wav"))
+_zv = {"obj": None, "tried": False, "ref": None, "sr": 0}
+_zv_lock = threading.Lock()
 
 
-def _kokoro_engine():
-    if _kokoro["tried"]:
-        return _kokoro["obj"]
-    _kokoro["tried"] = True
+def _zv_engine():
+    """惰性加载 ZipVoice 引擎；不可用返回 None。"""
+    if _zv["tried"]:
+        return _zv["obj"]
+    _zv["tried"] = True
     try:
+        import wave
+
+        import numpy as np
         import sherpa_onnx as so
 
         need = {
-            "model": os.path.join(KOKORO_DIR, "model.onnx"),
-            "voices": os.path.join(KOKORO_DIR, "voices.bin"),
-            "tokens": os.path.join(KOKORO_DIR, "tokens.txt"),
-            "lexicon": os.path.join(KOKORO_DIR, "lexicon-zh.txt"),
+            "tokens": os.path.join(ZV_DIR, "tokens.txt"),
+            "encoder": os.path.join(ZV_DIR, "encoder.int8.onnx"),
+            "decoder": os.path.join(ZV_DIR, "decoder.int8.onnx"),
+            "vocoder": os.path.join(ZV_DIR, "vocos_24khz.onnx"),
+            "lexicon": os.path.join(ZV_DIR, "lexicon.txt"),
+            "data_dir": os.path.join(ZV_DIR, "espeak-ng-data"),
+            "ref": ZV_REF,
         }
         for k, p in need.items():
-            if not os.path.isfile(p) or os.path.getsize(p) < 100:
-                print("[tts] kokoro missing %s: %s" % (k, p), flush=True)
+            if not os.path.exists(p):
+                print("[tts] zv missing %s: %s" % (k, p), flush=True)
                 return None
+        with wave.open(need["ref"], "rb") as w:
+            sr = w.getframerate()
+            d = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+            if w.getnchannels() > 1:
+                d = d.reshape(-1, w.getnchannels())[:, 0]
         t0 = time.time()
         cfg = so.OfflineTtsConfig(
             model=so.OfflineTtsModelConfig(
-                kokoro=so.OfflineTtsKokoroModelConfig(
-                    model=need["model"], voices=need["voices"],
-                    tokens=need["tokens"], lexicon=need["lexicon"], lang="zh"),
-                num_threads=2, debug=False),
+                zipvoice=so.OfflineTtsZipvoiceModelConfig(
+                    tokens=need["tokens"], encoder=need["encoder"],
+                    decoder=need["decoder"], vocoder=need["vocoder"],
+                    data_dir=need["data_dir"], lexicon=need["lexicon"]),
+                num_threads=2, provider="cpu", debug=False),
             max_num_sentences=1)
         obj = so.OfflineTts(cfg)
-        _kokoro["obj"] = obj
-        print("[tts] kokoro ready %.2fs sid=%d speed=%.2f" % (
-            time.time() - t0, KOKORO_SID, KOKORO_SPEED), flush=True)
+        _zv["ref"] = d
+        _zv["sr"] = sr
+        _zv["obj"] = obj
+        print("[tts] zipvoice ready %.2fs steps=%d ref=%.2fs" % (
+            time.time() - t0, ZV_STEPS, len(d) / sr), flush=True)
         return obj
     except Exception as e:  # noqa: BLE001
-        print("[tts] kokoro unavailable %r" % (e,), flush=True)
+        print("[tts] zipvoice unavailable %r" % (e,), flush=True)
         return None
 
 
-def _kokoro_wav(text, path):
-    eng = _kokoro_engine()
+def _zv_wav(text, path):
+    """ZipVoice 合成到 wav（晓晓音色）；成功返回 True。"""
+    eng = _zv_engine()
     if eng is None:
         return False
     try:
         import wave
 
-        audio = eng.generate(text, sid=KOKORO_SID, speed=KOKORO_SPEED)
-        n = len(audio.samples)
-        sr = audio.sample_rate
-        if n <= 0 or sr <= 0:
-            return False
-        with wave.open(path + ".part", "wb") as w:
-            w.setnchannels(1)
-            w.setsampwidth(2)
-            w.setframerate(sr)
-            buf = bytearray(n * 2)
-            for i, v in enumerate(audio.samples):
-                s = int(max(-1.0, min(1.0, v)) * 32767)
-                buf[i * 2] = s & 0xFF
-                buf[i * 2 + 1] = (s >> 8) & 0xFF
-            w.writeframes(bytes(buf))
-        os.replace(path + ".part", path)
+        with _zv_lock:
+            audio = eng.generate(text, ZV_PROMPT, _zv["ref"], _zv["sr"],
+                                 speed=ZV_SPEED, num_steps=ZV_STEPS)
+            n = len(audio.samples)
+            sr = audio.sample_rate
+            if n <= 0 or sr <= 0:
+                return False
+            with wave.open(path + ".part", "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(sr)
+                buf = bytearray(n * 2)
+                for i, v in enumerate(audio.samples):
+                    s = int(max(-1.0, min(1.0, float(v))) * 32767)
+                    buf[i * 2] = s & 0xFF
+                    buf[i * 2 + 1] = (s >> 8) & 0xFF
+                w.writeframes(bytes(buf))
+            os.replace(path + ".part", path)
         return True
     except Exception as e:  # noqa: BLE001
-        print("[tts] kokoro synth err %r" % (e,), flush=True)
+        print("[tts] zipvoice synth err %r" % (e,), flush=True)
         try:
             if os.path.isfile(path + ".part"):
                 os.remove(path + ".part")
@@ -2262,33 +2282,140 @@ def _kokoro_wav(text, path):
         return False
 
 
-def tts_mp3(text, retries=2):
+def _zv_preload():
+    """开机后台加载 ZipVoice 并预热一句，兜底触发时不用再等引擎加载。"""
+    eng = _zv_engine()
+    if eng is None:
+        return
+    try:
+        with _zv_lock:
+            eng.generate("好嘞。", ZV_PROMPT, _zv["ref"], _zv["sr"],
+                         speed=ZV_SPEED, num_steps=ZV_STEPS)
+        print("[tts] zipvoice warm ok", flush=True)
+    except Exception as e:  # noqa: BLE001
+        print("[tts] zipvoice warm err %r" % (e,), flush=True)
+
+
+def _edge_save(text, voice, rate, path, timeout=3.5):
+    """edge-tts 合成到 path；超时/失败返回 False。每次用独立 .part 文件，可并发。"""
+    import asyncio
+
+    import edge_tts
+
+    part = "%s.%d.part" % (path, threading.get_ident())
+    try:
+        async def _run():
+            await edge_tts.Communicate(text, voice, rate=rate).save(part)
+
+        asyncio.run(asyncio.wait_for(_run(), timeout))
+        if os.path.isfile(part) and os.path.getsize(part) > 512:
+            os.replace(part, path)
+            return True
+        return False
+    except (asyncio.TimeoutError, TimeoutError):
+        return False
+    except Exception as e:  # noqa: BLE001
+        print("[tts] edge err %r" % (e,), flush=True)
+        return False
+    finally:
+        try:
+            if os.path.isfile(part):
+                os.remove(part)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _first_ok(producers, hedge=0.0, timeout=20.0):
+    """并行跑多个合成函数，返回第一个成功的路径。
+
+    hedge>0 时后面的通道延后 hedge 秒启动：edge 正常 1.3 秒就回来，
+    根本不会启动本地兜底；edge 提前失败则立刻启动兜底，谁先成功用谁。
+    """
+    import queue
+
+    q = queue.Queue()
+    lock = threading.Lock()
+    pending = list(producers[1:])
+    timers = []
+
+    def _wrap(fn):
+        try:
+            q.put(fn())
+        except Exception as e:  # noqa: BLE001
+            print("[tts] channel err %r" % (e,), flush=True)
+            q.put(None)
+
+    def _start(fn):
+        threading.Thread(target=_wrap, args=(fn,), daemon=True).start()
+
+    def _start_pending():
+        with lock:
+            while pending:
+                _start(pending.pop(0))
+
+    _start(producers[0])
+    if hedge > 0:
+        t = threading.Timer(hedge, _start_pending)
+        t.daemon = True
+        t.start()
+        timers.append(t)
+    else:
+        _start_pending()
+    try:
+        for _ in range(len(producers)):
+            try:
+                r = q.get(timeout=timeout)
+            except queue.Empty:
+                return None
+            if r:
+                return r
+            _start_pending()   # 有通道提前失败 → 剩下的不用等 hedge
+        return None
+    finally:
+        for t in timers:
+            t.cancel()
+
+
+def tts_mp3(text, fallback=True):
     """合成一句话成音频文件，返回路径。
 
-    三条通道，全部本地优先：
-      1a) Kokoro-82M v1.1-zh（音色最接近晓晓的"顺滑"女声，单句 2.5~3.5 秒，靠预热缓存规避）；
-      1b) sherpa-onnx zh-ll VITS（0.2~0.8 秒，Kokoro 不可用时顶上）；
-      2)  edge-tts 晓晓（微软云，2~7 秒、偶发 20 秒超时，只在本地全挂时才用）。
-    端上的 MediaPlayer 能直接播 wav，所以本地通道输出 .wav 不改后缀约定 —— 
-    统一缓存成 .mp3 名字会有解码歧义，这里按实际格式给后缀。
-    为什么要重试：微软合成偶发超时/断连，一次失败就退到系统 TTS 的话，
-    老人会听到「不是小度那个声音」（用户反馈的「有几次音色不对」就是这里）。
+    通道顺序（用户选定）：
+      1) edge-tts 晓晓 +8%（微软云，正常 1.2~1.6 秒，最自然）；
+      2) ZipVoice 晓晓克隆（本地，同音色兜底）：edge 1.8 秒还没回来就同时启动，
+         谁先出结果用谁 —— edge 只是慢一点时仍用 edge，断网/超时才落到 ZipVoice；
+      3) zh-ll VITS（本地，0.2~0.8 秒，音色不同，只在上面两条全挂时救急）。
+    端上的 MediaPlayer 能直接播 wav，所以本地通道输出 .wav，edge 输出 .mp3。
     """
     os.makedirs(TTS_DIR, exist_ok=True)
     voice = (rules.load().get("tts_voice") or "zh-CN-XiaoxiaoNeural").strip()
     rate = (rules.load().get("tts_rate") or "+0%").strip()
 
-    # ---- 通道 1a：Kokoro（音色最接近晓晓）----
-    # 缓存键带上 sid/speed：换音色时不会误用旧嗓音的缓存。
-    kh = hashlib.md5(("kokoro|%d|%.2f|%s" % (KOKORO_SID, KOKORO_SPEED, text)).encode("utf-8")).hexdigest()
-    kpath = os.path.join(TTS_DIR, kh + ".wav")
-    if os.path.isfile(kpath) and os.path.getsize(kpath) > 512:
-        return kpath
-    if _kokoro_engine() is not None and _kokoro_wav(text, kpath):
-        _tts_trim()
-        return kpath
+    # ---- 通道 1：edge-tts（缓存命中 0 毫秒）----
+    epath = os.path.join(TTS_DIR, hashlib.md5(
+        ("%s|%s|%s" % (voice, rate, text)).encode("utf-8")).hexdigest() + ".mp3")
+    if os.path.isfile(epath) and os.path.getsize(epath) > 512:
+        return epath
 
-    # ---- 通道 1b：本地 zh-ll（快，Kokoro 不可用时的备胎）----
+    # ---- 通道 2：ZipVoice 兜底（缓存键带步数/语速）----
+    zpath = os.path.join(TTS_DIR, hashlib.md5(
+        ("zv|%d|%.2f|%s" % (ZV_STEPS, ZV_SPEED, text)).encode("utf-8")).hexdigest() + ".wav")
+    if os.path.isfile(zpath) and os.path.getsize(zpath) > 512:
+        return zpath
+
+    if fallback:
+        r = _first_ok([
+            lambda: epath if _edge_save(text, voice, rate, epath, 3.5) else None,
+            lambda: zpath if _zv_wav(text, zpath) else None,
+        ], hedge=1.8)
+        if r:
+            _tts_trim()
+            return r
+    else:
+        if _edge_save(text, voice, rate, epath, 3.5):
+            _tts_trim()
+            return epath
+
+    # ---- 通道 3：zh-ll 救急（音色不同，总比系统 TTS 强）----
     h = hashlib.md5(("local|%s" % text).encode("utf-8")).hexdigest()
     lpath = os.path.join(TTS_DIR, h + ".wav")
     if os.path.isfile(lpath) and os.path.getsize(lpath) > 512:
@@ -2296,44 +2423,7 @@ def tts_mp3(text, retries=2):
     if _tts_local_engine() is not None and _tts_local_wav(text, lpath):
         _tts_trim()
         return lpath
-
-    # ---- 通道 2：edge-tts ----
-    key = "%s|%s|%s" % (voice, rate, text)
-    path = os.path.join(TTS_DIR, hashlib.md5(key.encode("utf-8")).hexdigest() + ".mp3")
-    if os.path.isfile(path) and os.path.getsize(path) > 512:
-        return path
-    with _tts_lock:
-        if os.path.isfile(path) and os.path.getsize(path) > 512:
-            return path
-        import asyncio
-
-        import edge_tts
-
-        last = None
-        for attempt in range(retries + 1):
-            try:
-                async def _run():
-                    await edge_tts.Communicate(text, voice, rate=rate).save(path + ".part")
-
-                asyncio.run(_run())
-                if os.path.isfile(path + ".part") and os.path.getsize(path + ".part") > 512:
-                    os.replace(path + ".part", path)
-                    last = None
-                    break
-                last = RuntimeError("empty audio")
-            except Exception as e:  # noqa: BLE001
-                last = e
-                print("[tts] synth try %d err %r" % (attempt + 1, e), flush=True)
-                try:
-                    if os.path.isfile(path + ".part"):
-                        os.remove(path + ".part")
-                except Exception:  # noqa: BLE001
-                    pass
-                time.sleep(0.6 * (attempt + 1))
-        if last is not None:
-            raise last
-    _tts_trim()
-    return path
+    raise RuntimeError("tts all channels failed")
 
 
 def _tts_trim(keep=300):
@@ -2361,35 +2451,76 @@ APP_EXTRA = []
 # 音色试听样本目录（由 tools/gen_voice_samples.py 生成，一次性小文件）
 VOICE_SAMPLE_DIR = os.path.join(DATA_DIR, "voice_samples")
 
-_VOICE_CARDS = [
-    ("current_zhll.wav", "现在用的（本地 zh-ll）", "改动前的音色，最轻最快"),
-    ("kokoro25.wav", "Kokoro #25（女声）", "偏温柔，基频 229Hz"),
-    ("kokoro47.wav", "Kokoro #47（女声）", "更亮一点，基频 250Hz"),
-    ("kokoro57.wav", "Kokoro #57（女声）", "偏低沉稳，基频 192Hz"),
-    ("kokoro16.wav", "Kokoro #16（女声）", "更年轻，基频 240Hz"),
+# 音色试听：按「之前用过的 / 现在候选 / 其他可选」分组
+_VOICE_GROUPS = [
+    ("之前用过的声音", "这两个就是设备上真实用过的，按使用时间从早到晚", [
+        ("xiaoxiao_8.mp3", "① 晓晓 +8%（最早一直在用）",
+         "微软 edge-tts 云端 · 女声 · 单句 2~7 秒 · 偶尔超时会掉成系统声音"),
+        ("current_zhll.wav", "② 本地 zh-ll（上一版临时用的）",
+         "开源 VITS · 女声 · 0.2~0.8 秒 · 快但比较机械"),
+    ]),
+    ("现在试的（Kokoro 中文）", "开源模型，103 个中文音色，这几个是我按基频挑的女声", [
+        ("kokoro25.wav", "Kokoro #25（当前默认）", "偏温柔，基频 229Hz"),
+        ("kokoro47.wav", "Kokoro #47", "更亮一点，基频 250Hz"),
+        ("kokoro57.wav", "Kokoro #57", "偏低沉稳，基频 192Hz"),
+        ("kokoro16.wav", "Kokoro #16", "更年轻，基频 240Hz"),
+    ]),
+    ("★ 对晓晓做频谱校准后", "本地合成后再按晓晓的频谱包络做一次校准（EQ），基频本来就一样，"
+     "校准的是“明亮度”。每对都是同一句：上面原始、下面校准", [
+        ("kokoro31_raw.wav", "Kokoro #31 原始", "基频 253Hz，和晓晓一模一样；但声音偏暗"),
+        ("kokoro31_eq.wav", "★ Kokoro #31 + 校准", "频谱距离 3.32→0.74 dB，明亮度贴近晓晓"),
+        ("kokoro28_raw.wav", "Kokoro #28 原始", "基频 235Hz，原始偏闷"),
+        ("kokoro28_eq.wav", "★ Kokoro #28 + 校准", "频谱距离 3.22→0.48 dB"),
+        ("kokoro24_raw.wav", "Kokoro #24 原始", ""),
+        ("kokoro24_eq.wav", "Kokoro #24 + 校准", "3.72→0.59 dB"),
+        ("kokoro14_raw.wav", "Kokoro #14 原始", ""),
+        ("kokoro14_eq.wav", "Kokoro #14 + 校准", "3.90→0.42 dB（数值最接近）"),
+        ("kokoro27_raw.wav", "Kokoro #27 原始", ""),
+        ("kokoro27_eq.wav", "Kokoro #27 + 校准", "4.02→0.64 dB"),
+    ]),
+    ("其他可选（晓晓的兄弟姐妹）", "同样是微软云端，音色不同；延迟和晓晓一样 2~7 秒", [
+        ("xiaoxiao_0.mp3", "晓晓 +0%（原速）", "比 +8% 慢一点，更沉稳"),
+        ("xiaoxiao_15.mp3", "晓晓 +15%（更快）", "语速快一些，适合老人听不清时"),
+        ("xiaoyi.mp3", "晓伊（女声）", "比晓晓更年轻活泼"),
+        ("xiaobei.mp3", "晓北（东北女声）", "东北口音，亲切"),
+        ("xiaoni.mp3", "晓妮（陕西女声）", "陕西口音"),
+        ("yunxi.mp3", "云希（男声）", "年轻男声"),
+        ("yunjian.mp3", "云健（男声）", "浑厚男声，适合新闻播报"),
+        ("yunxia.mp3", "云夏（男声）", "少年音"),
+        ("yunyang.mp3", "云扬（男声）", "专业播音男声"),
+    ]),
 ]
 
 
 def voice_test_html():
     """手机上点一下就能试听各候选音色，挑一个最像小度的。"""
-    rows = []
-    for fn, title, desc in _VOICE_CARDS:
-        p = os.path.join(VOICE_SAMPLE_DIR, fn)
-        if not os.path.isfile(p):
+    blocks = []
+    hint = "以下全部是同一句话：「没找到蜡笔小新，您再说一遍呗」"
+    for group_title, group_desc, cards in _VOICE_GROUPS:
+        rows = []
+        for fn, title, desc in cards:
+            p = os.path.join(VOICE_SAMPLE_DIR, fn)
+            if not os.path.isfile(p):
+                continue
+            rows.append(
+                '<div class="card">'
+                f'<div class="t">{title}</div><div class="d">{desc}</div>'
+                f'<audio controls preload="none" src="/vs/{fn}"></audio>'
+                '</div>')
+        if not rows:
             continue
-        rows.append(
-            '<div class="card">'
-            f'<div class="info"><div class="t">{title}</div><div class="d">{desc}</div></div>'
-            f'<audio controls preload="none" src="/vs/{fn}"></audio>'
-            '</div>')
-    body = "".join(rows) or '<p class="tip">还没有样本文件。</p>'
+        blocks.append(
+            f'<h2>{group_title}</h2><p class="gd">{group_desc}</p>' + "".join(rows))
+    body = "".join(blocks) or '<p class="tip">还没有样本文件。</p>'
     return ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             '<title>音色试听</title><style>'
             'body{font-family:-apple-system,"PingFang SC",sans-serif;margin:0;background:#f5f6f8;color:#111}'
             '.wrap{max-width:680px;margin:0 auto;padding:24px 16px 40px}'
-            'h1{font-size:22px;margin:4px 0 6px}'
-            'p.sub{color:#666;font-size:15px;margin:0 0 18px}'
+            'h1{font-size:23px;margin:4px 0 6px}'
+            'h2{font-size:17px;margin:26px 0 4px;color:#1677ff}'
+            'p.sub{color:#666;font-size:15px;margin:0 0 6px}'
+            'p.gd{color:#888;font-size:13px;margin:0 0 10px;line-height:1.6}'
             '.card{background:#fff;border-radius:14px;padding:14px 16px;margin-bottom:12px;'
             'box-shadow:0 1px 4px rgba(0,0,0,.08)}'
             '.t{font-size:17px;font-weight:600}.d{font-size:13px;color:#666;margin-top:4px}'
@@ -2397,10 +2528,10 @@ def voice_test_html():
             'p.tip{color:#888;font-size:14px;line-height:1.7;margin-top:20px}'
             '</style></head><body><div class="wrap">'
             '<h1>音色试听</h1>'
-            '<p class="sub">同一句话，不同嗓音。听完记住编号告诉我就行</p>'
+            f'<p class="sub">{hint}</p>'
             f'{body}'
-            '<p class="tip">都是本地合成（离线、几十毫秒到 2 秒）。'
-            'Kokoro 音色更自然，但合成慢一点，我会用缓存 + 预热规避。</p>'
+            '<p class="tip">听到喜欢的，把标题（比如「① 晓晓 +8%」）告诉我，我切成默认。'
+            '本地模型几十毫秒出音；云端（晓晓系列）要 2~7 秒，但我会加缓存和预热尽量少等。</p>'
             '</div></body></html>')
 
 
@@ -2595,14 +2726,15 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/voice-test":
             return self._send(voice_test_html(), ctype="text/html; charset=utf-8")
         if u.path.startswith("/vs/"):
-            # 试听样本（只允许这目录下的 wav，防路径穿越）
+            # 试听样本（只允许这目录下的 wav/mp3，防路径穿越）
             name = os.path.basename(u.path[4:])
-            if not name.endswith(".wav") or "/" in name or ".." in name:
+            if not name.endswith((".wav", ".mp3")) or "/" in name or ".." in name:
                 return self._send({"err": "bad"}, 400)
             p = os.path.join(VOICE_SAMPLE_DIR, name)
             if not os.path.isfile(p):
                 return self._send({"err": "missing"}, 404)
-            return self._send(open(p, "rb").read(), ctype="audio/wav")
+            ct = "audio/mpeg" if name.endswith(".mp3") else "audio/wav"
+            return self._send(open(p, "rb").read(), ctype=ct)
         if u.path.startswith("/dl/"):
             return self._send_apk(u.path[4:])
         if u.path in ("/health",):
@@ -2786,6 +2918,7 @@ if __name__ == "__main__":
     threading.Thread(target=load_channels, kwargs={"force": True}, daemon=True).start()
     # 播报语预热要等网络就绪，放后台线程，失败不影响主服务
     threading.Thread(target=warm_tts, daemon=True).start()
+    threading.Thread(target=_zv_preload, daemon=True).start()
     threading.Thread(target=warm_guides, daemon=True).start()
     threading.Thread(target=_hb_check_loop, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)
