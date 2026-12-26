@@ -286,6 +286,18 @@ final class Overlay {
     }
 
     /**
+     * 执行动作期间（探端口 / 拉起影视 / 换台）的等待动画。
+     *
+     * 这段最长能有 2.5 秒（扫端口）+ 7 秒（等影视起来），屏幕上必须一直有东西在动，
+     * 否则老人以为卡死了 —— 用户反馈的「感觉像卡了」就是这一段。
+     * 用 12 秒的自动收起兜底：正常情况执行完会 closeAfterSpeech 立刻收，
+     * 万一执行线程异常退出，也不会把卡片永远挂在那儿。
+     */
+    static void working(Context ctx, final String main, final String sub) {
+        render(ctx, main == null || main.isEmpty() ? "稍等" : main, sub, true, 12000, false);
+    }
+
+    /**
      * @param waitSpeech true = 主文案先不显示，等语音起播（startSpeech）再逐字浮现
      */
     private static void render(final Context ctx, final String main, final String sub,
