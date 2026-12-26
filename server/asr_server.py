@@ -1555,7 +1555,13 @@ def warm_tts():
     每句最多试两次，全失败就跳过，等真正用到时再合成。
     """
     keys = ("wake_ack", "wake_only", "next", "prev", "pause", "play",
-            "volume_up", "volume_down", "nothing_playing", "notfound")
+            "volume_up", "volume_down", "nothing_playing", "notfound",
+            "clarify", "clarify_lost", "clarify_name", "guide",
+            "cast", "recommend", "recommend_none", "dismiss",
+            "resume_live", "resume_last", "resume_empty",
+            "asr_empty", "net_slow", "net_down", "server_err",
+            "fongmi_missing", "back", "home", "mute",
+            "open_live", "next_channel", "prev_channel")
     done = fail = 0
     for k in keys:
         t = rules.reply(k)
@@ -1912,11 +1918,12 @@ def _listen_ms(r):
     """
     a = r.get("action")
     cfg = rules.load()
+    # 统一时长：端上所有卡片都是 5.5 秒收（WAKE_WINDOW_MS）。
+    # 以前 clarify 给 30 秒，端上就真挂 30 秒 —— 用户反馈「很久才消失」。
     if a == "clarify":
-        # 反问之后要给老人足够时间想、组织语言（默认 30 秒）
-        return int(cfg.get("clarify_listen_ms") or 30000)
+        return int(cfg.get("clarify_listen_ms") or 5500)
     if a == "wake_only":
-        return int(cfg.get("wake_listen_ms") or 6500)
+        return int(cfg.get("wake_listen_ms") or 5500)
     if a in ("dismiss", "none"):
         return 0
     # 其余都是「执行类」：做完就收窗，等下次唤醒
@@ -1948,7 +1955,13 @@ TTS_DIR = os.path.join(DATA_DIR, "tts")
 _tts_lock = threading.Lock()
 
 
-def tts_mp3(text):
+def tts_mp3(text, retries=2):
+    """合成一句话成 mp3。
+
+    为什么要重试：微软 edge-tts 偶发超时/断连，一次失败就退到系统 TTS 的话，
+    老人会听到「不是小度那个声音」（用户反馈的「有几次音色不对」就是这里）。
+    重试 2 次（共 3 次尝试）再放弃，能挡掉绝大多数偶发失败。
+    """
     os.makedirs(TTS_DIR, exist_ok=True)
     voice = (rules.load().get("tts_voice") or "zh-CN-XiaoxiaoNeural").strip()
     rate = (rules.load().get("tts_rate") or "+0%").strip()
@@ -1963,11 +1976,29 @@ def tts_mp3(text):
 
         import edge_tts
 
-        async def _run():
-            await edge_tts.Communicate(text, voice, rate=rate).save(path + ".part")
+        last = None
+        for attempt in range(retries + 1):
+            try:
+                async def _run():
+                    await edge_tts.Communicate(text, voice, rate=rate).save(path + ".part")
 
-        asyncio.run(_run())
-        os.replace(path + ".part", path)
+                asyncio.run(_run())
+                if os.path.isfile(path + ".part") and os.path.getsize(path + ".part") > 512:
+                    os.replace(path + ".part", path)
+                    last = None
+                    break
+                last = RuntimeError("empty audio")
+            except Exception as e:  # noqa: BLE001
+                last = e
+                print("[tts] synth try %d err %r" % (attempt + 1, e), flush=True)
+                try:
+                    if os.path.isfile(path + ".part"):
+                        os.remove(path + ".part")
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(0.6 * (attempt + 1))
+        if last is not None:
+            raise last
     try:
         files = sorted((os.path.join(TTS_DIR, f) for f in os.listdir(TTS_DIR)),
                        key=os.path.getmtime)
