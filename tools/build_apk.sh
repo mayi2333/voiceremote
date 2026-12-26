@@ -10,8 +10,8 @@ AJ="$ROOT/tools/sdk/platforms/android-34/android.jar"
 SJ="$ROOT/tools/sherpa/aar/classes.jar"   # sherpa-onnx 的 Java 包装类（Kws 依赖）
 KT="$ROOT/tools/kt/kotlin-stdlib.jar"     # 上面那些类是用 Kotlin 写的，运行时必须一起进 dex
 OUT="android/build"
-VER_CODE=30
-VER_NAME=5.11
+VER_CODE=31
+VER_NAME=5.12
 
 rm -rf "$OUT"
 mkdir -p "$OUT/classes" "$OUT/dex" dist
