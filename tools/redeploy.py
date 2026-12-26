@@ -28,7 +28,7 @@ cmd = ('docker run -d --name voiceremote --restart unless-stopped --network host
        f'-v {APP}/model:/model:ro -v {APP}/data:/data '
        '-e ASR_MODEL_DIR=/model -e DATA_DIR=/data -e PORT=3070 '
        f'-e LLM_BASE={LLM_BASE} -e LLM_KEY={LLM_KEY} '
-       '-e LLM_MODEL=voiceremote-llm -e ASR_THREADS=2 '
+       '-e LLM_MODEL=voiceremote-llm -e ASR_THREADS=2 -e ZV_STEPS=4 '
        f'-e BARK_KEY={BARK_KEY} -e BARK_GROUP={BARK_GROUP} voiceremote:1')
 out, err = run(c, cmd, 120)
 print('id:', out.strip()[:16], err.strip()[:200], flush=True)
