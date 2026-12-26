@@ -63,18 +63,20 @@ public class VoiceService extends Service {
     private static final int WAKE_MAX_RECORD_MS = 2400;
     private static final int PREROLL_MS = 260;          // 前置缓冲，避免吃掉首字
     private static final long COOLDOWN_MS = 900;        // 两次识别最小间隔
-    private static final long WAKE_WINDOW_MS = 6500;    // 唤醒后等指令的时间，超时自动取消（对齐小度）
-    private static final long WAKE_LISTEN_MS = 4200;    // 窗口内真正开录的时间，之后只保留唤醒能力
-    private static final long CLARIFY_MS = 18000;       // 反问后等老人回答，窗口放宽
-    private static final long ACK_WAIT_MS = 900;         // 唤醒后等这么久还没听到人声，就应「我在」
     /**
-     * 播报结束后额外给的接话时间。
+     * 卡片统一存活时长：从「回复出来」算起 5.5 秒。
      *
-     * wakeTimeout 在播报期间会顺延（quietUntil），但播完之后「idle 已经超过 wakeWindow」，
-     * 会立刻收卡片 —— 老人刚听完「没找到XXX」，还没来得及开口，卡片就没了。
-     * 所以凡是要老人接话的回复，窗口都要额外加上这一段。
+     * 用户反馈：喊完「小团小团」后卡片消失的时间还算正常（6.5 秒），可以再短 1 秒；
+     * 而反问 / 没找到 那些要等 30 秒才收，明显不合理。
+     * 现在所有回复（我在 / 反问 / 没找到 / 报错 / 执行结果）都按这一个时间收：
+     *   close = max(回复时刻 + 5.5s, 播报结束 + 1.2s)
+     * 播报很长时按播完再留 1.2 秒，不会把正在说的话截断。
      */
-    private static final long SPEECH_GRACE_MS = 4000;
+    private static final long WAKE_WINDOW_MS = 5500;
+    private static final long WAKE_LISTEN_MS = 4200;    // 窗口内真正开录的时间，之后只保留唤醒能力
+    private static final long ACK_WAIT_MS = 900;         // 唤醒后等这么久还没听到人声，就应「我在」
+    /** 播报结束后额外留的 1.2 秒（统一时长的下限保护，别把正在说的话截断）。 */
+    private static final long SPEECH_GRACE_MS = 1200;
 
     public static volatile boolean RUNNING = false;
     public static volatile String STATUS = "未启动";
@@ -242,8 +244,7 @@ public class VoiceService extends Service {
             if (capturing) return;           // 老人已经在说了，别插话
             needAck = false;
             log("只喊了唤醒词，本地应「我在」");
-            // 卡片要留着等老人接着说，不能被估时收起（那会显得「说完就没了」）
-            Overlay.showHold(VoiceService.this, "我在", "请说指令");
+            Overlay.show(VoiceService.this, "我在", "请说指令");
             speak("我在");
         }
     };
@@ -896,7 +897,7 @@ public class VoiceService extends Service {
             boolean inWindow = kwsOn && System.currentTimeMillis() - wakeAt < wakeWindow;
             // 开录时长：普通唤醒只有前 4.2 秒（再往后电视已经起播，继续开着会捡到电视对白）；
             // 但「反问选哪一个」这种多轮场景要整段窗口都能收音 ——
-            // 之前 listenNow 硬用 WAKE_LISTEN_MS，澄清窗口拉到 18 秒也没用，
+            // 之前 listenNow 硬用 WAKE_LISTEN_MS，窗口再大也没用，
             // 老人 5 秒后回答「随便放一个」就完全收不到。
             long listenFor = wakeWindow > WAKE_LISTEN_MS ? wakeWindow : WAKE_LISTEN_MS;
             boolean listenNow = inWindow && System.currentTimeMillis() - wakeAt < listenFor;
@@ -1138,17 +1139,19 @@ public class VoiceService extends Service {
 
         // 多轮澄清：反问一句，并把免喊窗口拉长，老人直接回答“第二个”就行
         if ("clarify".equals(action)) {
-            // 反问之后老人会直接回答“第二个”，免喊窗口从现在重新计时
+            // 反问之后老人会直接回答“第二个”，免喊窗口从现在重新计时。
+            // 窗口统一 5.5 秒（不再用服务端 30 秒的 clarify_listen_ms）：
+            // 之前卡片要挂 30 秒才收，老人以为「怎么还不走」。
             wakeAt = System.currentTimeMillis();
-            wakeWindow = srvListen > 0 ? srvListen : CLARIFY_MS;
+            wakeWindow = WAKE_WINDOW_MS;
             armWakeTimeout();
             // 反问期间屏幕可能已经超时熄了，重新点亮，否则老人看不到「你说的是哪一个」
             try {
                 if (!isScreenOn(this) || isLocked(this)) wakeScreen(this, false);
             } catch (Throwable ignored) {
             }
-            // 留着等老人回答：不能被估时收起，否则他还没开口选项就没了
-            Overlay.showHold(this, reply.isEmpty() ? "你是想看哪一个？" : reply, text);
+            // 统一时长：到点由 wakeTimeout 收（不再长挂等老人回答）
+            Overlay.show(this, reply.isEmpty() ? "你是想看哪一个？" : reply, text);
             speak(reply);
             return;
         }
@@ -1157,23 +1160,24 @@ public class VoiceService extends Service {
         if ("wake_only".equals(action)) {
             // 只喊了唤醒词：像小度一样应一声「我在」，然后把窗口重新拉满，
             // 老人听完这句再慢慢说要干什么（播报期间收音被屏蔽的那段会由超时任务顺延）
-            Overlay.showHold(this, reply.isEmpty() ? "我在" : reply, "请说指令");
+            Overlay.show(this, reply.isEmpty() ? "我在" : reply, "请说指令");
             speak(reply.isEmpty() ? "我在" : reply);
             wakeAt = System.currentTimeMillis();
-            wakeWindow = srvListen > 0 ? srvListen : WAKE_WINDOW_MS;
+            wakeWindow = WAKE_WINDOW_MS;
             armWakeTimeout();
             return;
         }
         if ("dismiss".equals(action)) {
             // 老人明确说「没事了」：这是本轮真正结束 —— 立刻清窗口、收卡片。
-            // 不走 hideAfterSpeech：他说完「好」就不该再等了，下一句必须重新喊唤醒词。
+            // 说完「好」就不再听了：下一句必须重新喊唤醒词。
             wakeAt = 0;
             wakeWindow = WAKE_WINDOW_MS;
             ui.removeCallbacks(wakeTimeout);
             ui.removeCallbacks(ackTask);
             Overlay.show(this, reply.isEmpty() ? "好" : reply, text);
             speak(reply.isEmpty() ? "好" : reply);
-            Overlay.hideAfterSpeech(quietUntil, 6000);
+            // wakeAt 已清零（不再听），卡片由 closeAfterSpeech 在播完后收
+            Overlay.closeAfterSpeech();
             return;
         }
         if ("none".equals(action)) {
@@ -1181,7 +1185,7 @@ public class VoiceService extends Service {
                 // 「没找到XXX」之后老人十有八九会立刻换个说法再说一遍。
                 // 这里不能按「本轮结束」处理：卡片要保持住、窗口也要重开，
                 // 否则他补的那句话根本收不到（以前的表现就是「说没找到，再说就没反应」）。
-                Overlay.showHold(this, reply, text);
+                Overlay.show(this, reply, text);
                 speak(reply);
                 if (!"no-wake".equals(via)) {
                     wakeAt = System.currentTimeMillis();
@@ -1196,19 +1200,20 @@ public class VoiceService extends Service {
 
         // 执行前就关掉免唤醒窗口：影视一起来就会出声，之后任何窗口内收到的
         // 都只是电视对白，会被当成新指令（"乱回复"的主要来源）。
-        // 需要连续说的场景只有「反问选哪一个」，那条分支自己会把窗口拉到 18 秒。
-        // 服务端说还要继续听（例如它又追问了一句），就别把窗口关掉
+        // 服务端说还要继续听（例如它又追问了一句）也只在统一窗口内听，不放大到 30 秒。
         if (srvListen > 0) {
+            // 服务端说还要继续听：但窗口统一封顶在 WAKE_WINDOW_MS（5.5 秒），
+            // 不能让 30 秒那种长窗口再溜进来 —— 卡片挂太久就是用户说的「很久才消失」。
             wakeAt = System.currentTimeMillis();
-            wakeWindow = srvListen;
+            wakeWindow = Math.min(srvListen, WAKE_WINDOW_MS);
             armWakeTimeout();
         } else {
             wakeAt = 0;
             wakeWindow = WAKE_WINDOW_MS;
             ui.removeCallbacks(wakeTimeout);
         }
-        // 执行类：卡片兜底时间给足（等影视就绪最长 7 秒），执行完由 hideAfterSpeech 收
-        Overlay.showFor(this, reply.isEmpty() ? text : reply, text, 20000);
+        // 执行类：文字等语音起播再出（字声同步）；播完由 closeAfterSpeech 收
+        Overlay.show(this, reply.isEmpty() ? text : reply, text);
         // 「先回应，再执行」：立刻播报，别等端口探测/拉起影视那几秒才出声。
         // 老人听到「换到CCTV-1」就知道听到了，而不是盯着没反应的屏幕等。
         speak(reply.isEmpty() ? text : reply);
@@ -1239,7 +1244,7 @@ public class VoiceService extends Service {
                     // 但回复语可能还在播，等它说完再收（否则卡片先没了、声音还在响，
                     // 老人会以为还有下一轮）。最多等 8 秒，避免长句把卡片挂太久。
                     // 被新唤醒打断（EPOCH 变了）时不收：那张卡片是新的一轮，收了就把新对话掐了。
-                    if (myEpoch == EPOCH) Overlay.hideAfterSpeech(quietUntil, 8000);
+                    if (myEpoch == EPOCH) Overlay.closeAfterSpeech();
                 }
             }
         });
@@ -1248,13 +1253,12 @@ public class VoiceService extends Service {
     /**
      * 异常时既出声又弹层，让老人知道发生了什么。
      *
-     * 注意这里用 showHold：说「再说一遍」之后老人会马上重复一遍，
-     * 卡片要是说完就收（＝本轮结束），他重复的话就听不到了。
-     * 保持到窗口超时 / 他真说了为止。
+     * 用统一的 show + wakeTimeout：说「再说一遍」之后老人会马上重复一遍，
+     * 5.5 秒的窗口够他开口；超时卡片自动收，不会长挂。
      */
     private void speakFail(String say, String sub, String detail) {
         STATUS = "监听中（等唤醒词）";
-        Overlay.showHold(this, say, detail == null || detail.isEmpty() ? sub : detail);
+        Overlay.show(this, say, detail == null || detail.isEmpty() ? sub : detail);
         speak(say);
         // 报错后重新给一个窗口：老人通常会立刻再说一遍，不该逼他重新喊唤醒词
         wakeAt = System.currentTimeMillis();
@@ -1417,6 +1421,9 @@ public class VoiceService extends Service {
                     @Override
                     public void run() {
                         if (file != null && play(file)) return;
+                        // 走到这里说明网关音色没拿到（合成失败/网络问题），只能用系统 TTS。
+                        // 记一条日志：用户反馈「有时声音不对」时能对上时间点。
+                        log("网关音色不可用，回退系统TTS：" + text);
                         fallbackTts(text);
                     }
                 });
@@ -1433,7 +1440,9 @@ public class VoiceService extends Service {
             if (f.isFile() && f.length() > 512) return f;
             String url = (host.startsWith("http") ? host : "http://" + host)
                     + "/tts?text=" + URLEncoder.encode(text, "UTF-8");
-            byte[] body = httpGetBytes(url, 6000);
+            // 10 秒：服务端合成失败会重试 2 次（每次可能 1.5 秒），6 秒会把重试截断，
+            // 截断后只能退回系统 TTS（音色不对）。现在字声同步，等一会儿也只是转省略号。
+            byte[] body = httpGetBytes(url, 10000);
             if (body == null || body.length < 512) return null;
             FileOutputStream out = new FileOutputStream(f);
             out.write(body);
@@ -1472,6 +1481,7 @@ public class VoiceService extends Service {
                 Overlay.noteSpeech(quietUntil);
             }
             mp.start();
+            Overlay.startSpeech();      // 字声同步：语音真的响了，文字才开始浮现
             return true;
         } catch (Exception e) {
             log("播报失败: " + e);
@@ -1492,6 +1502,7 @@ public class VoiceService extends Service {
                 Overlay.noteSpeech(quietUntil);
             }
             tts.speak(s, TextToSpeech.QUEUE_FLUSH, null, "vr");
+            Overlay.startSpeech();      // 兜底音色也保持字声同步
         } catch (Exception ignored) {
         }
     }
