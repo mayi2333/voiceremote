@@ -1306,13 +1306,23 @@ public class VoiceService extends Service {
         }
         int port = needTv ? port(ctx, p) : 0;
         boolean launched = false;
+        // 执行等待动画：端口探测最坏 2.5 秒、拉起影视再等 7 秒，这段时间屏幕上
+        // 必须有个"在动"的东西，否则老人以为卡死了（用户反馈"像是卡了"）。
+        // 只在真正会等的路径上播，毫秒级完成的步骤闪一下反而更糟。
+        if (needTv && port <= 0 && ctx instanceof VoiceService) {
+            Overlay.working(ctx, "正在打开", "稍等一下啊");
+        }
         if (needTv && port <= 0) {
             // 影视被系统回收时不能把指令丢掉：拉起后等端口就绪，再把步骤重放一遍
             log("影视没就绪，拉起后等它");
-            if (ctx instanceof VoiceService) {
+            if (ctx instanceof VoiceService && speakAtEnd) {
+                // 只有测试按钮会走到这里（handle 里已经先播过回复语了）。
+                // 这里再 speak 会 FLUSH 掉上一句，老人听到"话说一半断了"。
                 ((VoiceService) ctx).speak("播放软件没开，我先开一下");
-                // 等端口最多 7 秒，卡片兜底时间给足，别等一半自己收了
-                Overlay.showFor(ctx, "正在打开影视", "稍等一下", 12000);
+            }
+            if (ctx instanceof VoiceService) {
+                // 等端口最多 7 秒：卡片切成带省略号的「正在打开」，别只留一行静态文字
+                Overlay.working(ctx, "正在打开影视", "稍等一下啊");
             }
             bringFront(ctx);
             launched = true;
