@@ -2181,12 +2181,94 @@ def _tts_local_wav(text, path):
         return False
 
 
+# ---------------------------------------------------------------- Kokoro 通道（更像晓晓的嗓音）
+# Kokoro-82M v1.1-zh：Apache-2.0 开源、103 个中文音色（3~57 女声 zf_、58~102 男声 zm_）。
+# 音色比 zh-ll 那种 VITS 更接近现代神经网络音色（也就是晓晓那种"顺滑"的听感）。
+# 代价是慢：单句 2.5~3.5 秒（zh-ll 只要 0.2~0.8 秒）。
+# 所以策略是：常用语开机就预合成进缓存（之后 0.01 秒命中），只有动态句子才现场合成；
+# 动态句走 Kokoro，失败/超时再退 zh-ll。
+KOKORO_DIR = os.environ.get("KOKORO_DIR", os.path.join(DATA_DIR, "tts3"))
+_kokoro = {"obj": None, "tried": False}
+KOKORO_SID = int(os.environ.get("KOKORO_SID", "25"))   # 女声，基频 229Hz（接近晓晓）
+KOKORO_SPEED = float(os.environ.get("KOKORO_SPEED", "1.15"))
+
+
+def _kokoro_engine():
+    if _kokoro["tried"]:
+        return _kokoro["obj"]
+    _kokoro["tried"] = True
+    try:
+        import sherpa_onnx as so
+
+        need = {
+            "model": os.path.join(KOKORO_DIR, "model.onnx"),
+            "voices": os.path.join(KOKORO_DIR, "voices.bin"),
+            "tokens": os.path.join(KOKORO_DIR, "tokens.txt"),
+            "lexicon": os.path.join(KOKORO_DIR, "lexicon-zh.txt"),
+        }
+        for k, p in need.items():
+            if not os.path.isfile(p) or os.path.getsize(p) < 100:
+                print("[tts] kokoro missing %s: %s" % (k, p), flush=True)
+                return None
+        t0 = time.time()
+        cfg = so.OfflineTtsConfig(
+            model=so.OfflineTtsModelConfig(
+                kokoro=so.OfflineTtsKokoroModelConfig(
+                    model=need["model"], voices=need["voices"],
+                    tokens=need["tokens"], lexicon=need["lexicon"], lang="zh"),
+                num_threads=2, debug=False),
+            max_num_sentences=1)
+        obj = so.OfflineTts(cfg)
+        _kokoro["obj"] = obj
+        print("[tts] kokoro ready %.2fs sid=%d speed=%.2f" % (
+            time.time() - t0, KOKORO_SID, KOKORO_SPEED), flush=True)
+        return obj
+    except Exception as e:  # noqa: BLE001
+        print("[tts] kokoro unavailable %r" % (e,), flush=True)
+        return None
+
+
+def _kokoro_wav(text, path):
+    eng = _kokoro_engine()
+    if eng is None:
+        return False
+    try:
+        import wave
+
+        audio = eng.generate(text, sid=KOKORO_SID, speed=KOKORO_SPEED)
+        n = len(audio.samples)
+        sr = audio.sample_rate
+        if n <= 0 or sr <= 0:
+            return False
+        with wave.open(path + ".part", "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(sr)
+            buf = bytearray(n * 2)
+            for i, v in enumerate(audio.samples):
+                s = int(max(-1.0, min(1.0, v)) * 32767)
+                buf[i * 2] = s & 0xFF
+                buf[i * 2 + 1] = (s >> 8) & 0xFF
+            w.writeframes(bytes(buf))
+        os.replace(path + ".part", path)
+        return True
+    except Exception as e:  # noqa: BLE001
+        print("[tts] kokoro synth err %r" % (e,), flush=True)
+        try:
+            if os.path.isfile(path + ".part"):
+                os.remove(path + ".part")
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+
 def tts_mp3(text, retries=2):
     """合成一句话成音频文件，返回路径。
 
-    两条通道，优先本地：
-      1) sherpa-onnx + 中文 VITS：几十毫秒，音色稳定，不依赖外网；
-      2) edge-tts 晓晓：本地模型没装/失败时才用，带重试。
+    三条通道，全部本地优先：
+      1a) Kokoro-82M v1.1-zh（音色最接近晓晓的"顺滑"女声，单句 2.5~3.5 秒，靠预热缓存规避）；
+      1b) sherpa-onnx zh-ll VITS（0.2~0.8 秒，Kokoro 不可用时顶上）；
+      2)  edge-tts 晓晓（微软云，2~7 秒、偶发 20 秒超时，只在本地全挂时才用）。
     端上的 MediaPlayer 能直接播 wav，所以本地通道输出 .wav 不改后缀约定 —— 
     统一缓存成 .mp3 名字会有解码歧义，这里按实际格式给后缀。
     为什么要重试：微软合成偶发超时/断连，一次失败就退到系统 TTS 的话，
@@ -2196,7 +2278,17 @@ def tts_mp3(text, retries=2):
     voice = (rules.load().get("tts_voice") or "zh-CN-XiaoxiaoNeural").strip()
     rate = (rules.load().get("tts_rate") or "+0%").strip()
 
-    # ---- 通道 1：本地 ----
+    # ---- 通道 1a：Kokoro（音色最接近晓晓）----
+    # 缓存键带上 sid/speed：换音色时不会误用旧嗓音的缓存。
+    kh = hashlib.md5(("kokoro|%d|%.2f|%s" % (KOKORO_SID, KOKORO_SPEED, text)).encode("utf-8")).hexdigest()
+    kpath = os.path.join(TTS_DIR, kh + ".wav")
+    if os.path.isfile(kpath) and os.path.getsize(kpath) > 512:
+        return kpath
+    if _kokoro_engine() is not None and _kokoro_wav(text, kpath):
+        _tts_trim()
+        return kpath
+
+    # ---- 通道 1b：本地 zh-ll（快，Kokoro 不可用时的备胎）----
     h = hashlib.md5(("local|%s" % text).encode("utf-8")).hexdigest()
     lpath = os.path.join(TTS_DIR, h + ".wav")
     if os.path.isfile(lpath) and os.path.getsize(lpath) > 512:
@@ -2265,6 +2357,51 @@ APP_META = [
 ]
 # 备用版本：目前不放官方原版（会和机器上已有影视撞包名）
 APP_EXTRA = []
+
+# 音色试听样本目录（由 tools/gen_voice_samples.py 生成，一次性小文件）
+VOICE_SAMPLE_DIR = os.path.join(DATA_DIR, "voice_samples")
+
+_VOICE_CARDS = [
+    ("current_zhll.wav", "现在用的（本地 zh-ll）", "改动前的音色，最轻最快"),
+    ("kokoro25.wav", "Kokoro #25（女声）", "偏温柔，基频 229Hz"),
+    ("kokoro47.wav", "Kokoro #47（女声）", "更亮一点，基频 250Hz"),
+    ("kokoro57.wav", "Kokoro #57（女声）", "偏低沉稳，基频 192Hz"),
+    ("kokoro16.wav", "Kokoro #16（女声）", "更年轻，基频 240Hz"),
+]
+
+
+def voice_test_html():
+    """手机上点一下就能试听各候选音色，挑一个最像小度的。"""
+    rows = []
+    for fn, title, desc in _VOICE_CARDS:
+        p = os.path.join(VOICE_SAMPLE_DIR, fn)
+        if not os.path.isfile(p):
+            continue
+        rows.append(
+            '<div class="card">'
+            f'<div class="info"><div class="t">{title}</div><div class="d">{desc}</div></div>'
+            f'<audio controls preload="none" src="/vs/{fn}"></audio>'
+            '</div>')
+    body = "".join(rows) or '<p class="tip">还没有样本文件。</p>'
+    return ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">'
+            '<title>音色试听</title><style>'
+            'body{font-family:-apple-system,"PingFang SC",sans-serif;margin:0;background:#f5f6f8;color:#111}'
+            '.wrap{max-width:680px;margin:0 auto;padding:24px 16px 40px}'
+            'h1{font-size:22px;margin:4px 0 6px}'
+            'p.sub{color:#666;font-size:15px;margin:0 0 18px}'
+            '.card{background:#fff;border-radius:14px;padding:14px 16px;margin-bottom:12px;'
+            'box-shadow:0 1px 4px rgba(0,0,0,.08)}'
+            '.t{font-size:17px;font-weight:600}.d{font-size:13px;color:#666;margin-top:4px}'
+            'audio{width:100%;margin-top:10px}'
+            'p.tip{color:#888;font-size:14px;line-height:1.7;margin-top:20px}'
+            '</style></head><body><div class="wrap">'
+            '<h1>音色试听</h1>'
+            '<p class="sub">同一句话，不同嗓音。听完记住编号告诉我就行</p>'
+            f'{body}'
+            '<p class="tip">都是本地合成（离线、几十毫秒到 2 秒）。'
+            'Kokoro 音色更自然，但合成慢一点，我会用缓存 + 预热规避。</p>'
+            '</div></body></html>')
 
 
 def apk_html(host):
@@ -2455,6 +2592,17 @@ class H(BaseHTTPRequestHandler):
         host = self.headers.get("Host") or "127.0.0.1:%d" % PORT
         if u.path in ("/", "/index.html"):
             return self._send(apk_html(host), ctype="text/html; charset=utf-8")
+        if u.path == "/voice-test":
+            return self._send(voice_test_html(), ctype="text/html; charset=utf-8")
+        if u.path.startswith("/vs/"):
+            # 试听样本（只允许这目录下的 wav，防路径穿越）
+            name = os.path.basename(u.path[4:])
+            if not name.endswith(".wav") or "/" in name or ".." in name:
+                return self._send({"err": "bad"}, 400)
+            p = os.path.join(VOICE_SAMPLE_DIR, name)
+            if not os.path.isfile(p):
+                return self._send({"err": "missing"}, 404)
+            return self._send(open(p, "rb").read(), ctype="audio/wav")
         if u.path.startswith("/dl/"):
             return self._send_apk(u.path[4:])
         if u.path in ("/health",):
