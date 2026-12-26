@@ -372,7 +372,13 @@ def steps_for(r):
                     {"op": "key", "key": "ok"}]
         return [{"op": "open"}, {"op": "push", "url": r["url"], "wait": 350}]
     if a == "search_vod" and r.get("vod_id") and r.get("site"):
-        return [{
+        # cast 让 FongMi 自己拉详情、选集、起播。
+        # 触屏版的自动起播已经由 APK 补丁解决（VideoActivity.xwew 里判断 cast=true
+        # 后找选中剧集直接 xuvt 起播并进全屏），正常情况下这里只发一步 cast 就够。
+        # 后面那一下确定键是给「装的是没打补丁的旧包」兜底：等详情页把剧集列表
+        # 渲染出来再按，落在已选中的那一集上就是起播。
+        cfg = load()
+        steps = [{
             "op": "cast",
             "config": r.get("config_url", ""),
             "site": r["site"],
@@ -381,7 +387,11 @@ def steps_for(r):
             "flag": r.get("flag", ""),
             "ep_label": r.get("ep_label", ""),
             "position": r.get("position", -1),
+            "wait": 2600 if cfg.get("vod_fullscreen", True) else 0,
         }]
+        if cfg.get("vod_fullscreen", True):
+            steps.append({"op": "key", "key": "ok"})
+        return steps
     if a == "search_vod" and r.get("url"):
         # 没有剧集 ID 时退回直链
         return [{"op": "open"}, {"op": "push", "url": r["url"], "wait": 350}]
