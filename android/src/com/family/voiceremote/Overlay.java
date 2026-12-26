@@ -23,17 +23,17 @@ import android.widget.TextView;
  *
  * 三种状态：
  *   1) thinking —— 刚被唤醒 / 正在理解，主文案下方是跳动的省略号
- *   2) typing   —— 结果出来了，文字逐字浮现（像小度那样），比整段蹦出来显得快
+ *   2) typing   —— 结果出来了，文字逐字浮现（像小度那样）
  *   3) 收起      —— 本轮结束
  *
  * 形象刻意和小度区分：小度是蓝色光球，我们是暖橙色圆标 +「团」字。
  *
- * 收起规则（v5.7 重做）：
- *   卡片可见 = 本轮对话还活着，所以「任何一次 show 都必须自带兜底收起时间」。
- *   之前 show() 不带计时器，靠调用方自己记着 hideAfterSpeech —— 只要有一条分支
- *   忘了（比如「没找到这个节目」「没事了」），卡片就会永远挂在屏幕上。
- *   现在：普通结果按字数估时自动收起；多轮反问（等老人回答）用 showHold 保持，
- *   由唤醒超时来收；所有路径最长 45 秒也会自动消失，绝不可能卡死。
+ * v5.12 的两条改动：
+ *   ① 字声同步：结果卡片的文字不再「先蹦出来干等声音」。先显示跳动省略号，
+ *      等 VoiceService 真正起播时调 startSpeech() 才逐字浮现。
+ *      以前文字比声音早 1~1.5 秒（要先去网关取 mp3），看着就是「字先出、声后到」。
+ *   ② 统一时长：卡片何时收由 VoiceService 的 wakeTimeout 一个公式决定，
+ *      这里只留一个安全兜底（防止意外卡死）。不再有「留着等老人回答」的长挂。
  */
 final class Overlay {
 
@@ -50,25 +50,11 @@ final class Overlay {
     static volatile Runnable onClosed;
 
     private static boolean thinking = false;
-    /** 当前这张卡片是不是「留着等老人接话」的（反问 / 只说唤醒词）。 */
-    private static boolean holding = false;
     /** 播报预计结束时刻（由 VoiceService 在真正起播时写入）。 */
     private static volatile long speechUntil = 0;
-    /**
-     * 当前排着的「收起链」只允许有一条。
-     *
-     * 之前用「代次 + 多个定时器」，看似防串台，实际有两个坑：
-     *   1) hideAfterSpeech 常常紧跟在 show() 后面调用，而 show 是 post 到 UI 线程的，
-     *      代次还没 +1，任务一比对就误判成「过期」，卡片反而不收了；
-     *   2) 多条链同时存在时，旧的会收掉新一轮的卡片。
-     * 现在统一成一条链：每次 render / 重新排收起，先 cancel 旧的，再挂新的。
-     * 谁最后动过卡片，就由谁决定它什么时候收。
-     */
+    /** 当前排着的「收起链」只允许有一条：每次 render / 重新排收起，先 cancel 旧的再挂新的。 */
     private static Runnable hideChain;
-    /**
-     * 轮次编号：每弹一张新卡片 / 收一次卡片 +1。
-     * 延时收起必须绑定轮次，否则「上一轮的收起到点」会把老人刚喊出来的新一轮收掉。
-     */
+    /** 轮次编号：每弹一张新卡片 / 收一次卡片 +1；延时收起必须绑定轮次，防误收新一轮。 */
     private static int round = 0;
     private static int frame = 0;
 
@@ -76,6 +62,12 @@ final class Overlay {
     private static String fullText = "";
     private static int typed = 0;
     private static Runnable typeTask;
+
+    // 等语音起播再显示的文字（字声同步）
+    private static String waitMain = "";
+    private static boolean waitingSpeech = false;
+    /** 等语音起播的兜底：2.5 秒还没起播（TTS 失败等），也把字显示出来，别让省略号转圈。 */
+    private static final long REVEAL_FALLBACK_MS = 2500;
 
     private static void cancelHideChain() {
         if (hideChain != null) {
@@ -85,10 +77,6 @@ final class Overlay {
     }
 
     /** 挂一条「到点就收」的链（先把旧的撤掉）。 */
-    private static void scheduleHide(long delayMs) {
-        scheduleHide(delayMs, round);
-    }
-
     private static void scheduleHide(long delayMs, final int round0) {
         cancelHideChain();
         final Runnable fire = new Runnable() {
@@ -128,72 +116,105 @@ final class Overlay {
     }
 
     /**
-     * 结果播报：主文案逐字浮现，按字数估时后自动收起。
-     * 任何调用方都不用再记着去收 —— 卡片自己会走，绝不会挂在屏幕上。
+     * 结果卡片：文字等语音起播再逐字浮现（字声同步）。
+     * 安全兜底 15 秒（真正何时收由 VoiceService 的 wakeTimeout 统一决定）。
      */
     static void show(Context ctx, final String main, final String sub) {
-        render(ctx, main, sub, false, estMs(main), false);
+        render(ctx, main, sub, false, 15000, true);
     }
 
-    /** 指定兜底时长的普通结果卡片（例如「正在打开影视」要等端口，可能 7 秒）。 */
+    /** 不等语音的卡片（「正在打开影视」这种没有播报的过渡提示）。 */
     static void showFor(Context ctx, final String main, final String sub, long ms) {
         render(ctx, main, sub, false, ms, false);
     }
 
-    /**
-     * 需要「卡片留着等老人接话」的场景（反问选哪个、只说唤醒词等指令）。
-     * 不用估时收起，由 VoiceService 的唤醒超时来收；45 秒兜底，防任何意外卡死。
-     */
-    static void showHold(Context ctx, final String main, final String sub) {
-        render(ctx, main, sub, false, 45000, true);
-    }
-
-    /** 播报真正起播时由 VoiceService 告知预计结束时刻，收卡片按它来算。 */
+    /** 播报真正起播时由 VoiceService 告知预计结束时刻。 */
     static void noteSpeech(long until) {
         speechUntil = until;
     }
 
     /**
-     * 播报结束后收卡片（执行完 / 报错 / 没找到 时调用）。
-     * 正在「等老人接话」的卡片不收 —— 那是多轮对话，收了他就没法回答了。
-     *
-     * 播报是异步的（要先去网关取 mp3），调用时 quietUntil 可能还是 0，
-     * 所以要等它被设上再按「播报结束 + 400ms」收，避免卡片先没了声音还在响。
-     *
-     * 只用在「说完就完事」的场景（执行完操作、说没事了）；
-     * 老人可能还要接话的（反问、没找到、报错）一律用 showHold，由唤醒超时来收。
+     * 语音真正开始播了：把等着的那段文字逐字浮现出来。
+     * 由 VoiceService 在 mp.start() / tts.speak() 那一刻调用（另有 2.5 秒兜底调用）。
      */
-    static void hideAfterSpeech(final long quietUntil, final long maxMs) {
+    static void startSpeech() {
         ui.post(new Runnable() {
-            private final long asked = System.currentTimeMillis();
-            /** 首次执行时绑定当时轮次（render 在同一 UI 队列里先跑，此处已是稳定状态）。 */
+            @Override
+            public void run() {
+                try {
+                    if (!waitingSpeech) return;
+                    waitingSpeech = false;
+                    ui.removeCallbacks(revealTask);
+                    thinking = false;
+                    ui.removeCallbacks(dotTask);
+                    if (dots != null) dots.setVisibility(View.GONE);
+                    startType(waitMain == null ? "" : waitMain);
+                } catch (Exception ignored) {
+                }
+            }
+        });
+    }
+
+    /** 兜底：语音迟迟不起播时，也把文字显示出来。 */
+    private static final Runnable revealTask = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                if (!waitingSpeech) return;
+                waitingSpeech = false;
+                thinking = false;
+                ui.removeCallbacks(dotTask);
+                if (dots != null) dots.setVisibility(View.GONE);
+                startType(waitMain == null ? "" : waitMain);
+            } catch (Exception ignored) {
+            }
+        }
+    };
+
+    /**
+     * 播完就收：等语音真正起播、按「播报结束 + 1.2 秒」收起卡片。
+     *
+     * 用在 wakeAt 已经清零（不再收音）的分支：说「没事了」、执行类动作做完。
+     * 这些分支没有 wakeTimeout 兜底，所以必须由这里来收。
+     * 语音还没起播（mp3 还在路上）时每 250ms 看一次，最多等 5 秒；
+     * 一直没播（TTS 失败）就 1.2 秒后收，绝不挂死。
+     */
+    static void closeAfterSpeech() {
+        closeAfterSpeech(SPEECH_TOTAL_MS);
+    }
+
+    /**
+     * @param minTotalMs 卡片至少显示这么久（从调用时刻算起）。
+     *                   统一用 SPEECH_TOTAL_MS = 5.5 秒，和 wakeTimeout 的窗口一致：
+     *                   「我在 / 反问 / 没找到 / 执行结果」全都同一个时间消失。
+     */
+    static void closeAfterSpeech(final long minTotalMs) {
+        final long asked = System.currentTimeMillis();
+        ui.post(new Runnable() {
+            /** 首次在 UI 线程执行时才绑定轮次：调用方多在非 UI 线程，
+             *  那时 show() 的 render 还没跑，此刻的 round 是上一轮的。 */
             private int myRound = -1;
 
             @Override
             public void run() {
                 try {
                     if (myRound < 0) myRound = round;
-                    if (myRound != round) return;              // 已经换了新一轮，作废
-                    // 等老人接话的卡片：这里直接不管，但绝不能 cancelHideChain ——
-                    // 那条链是 showHold 的 45 秒兜底，撤掉的话一旦唤醒超时也没触发，
-                    // 卡片就永远挂着了（正是我们要修的 bug）。
-                    if (holding) return;
+                    if (myRound != round) return;        // 已经换了一轮，作废
                     long now = System.currentTimeMillis();
+                    long elapsed = now - asked;
                     long cur = speechUntil;
                     long delay;
                     if (cur > now) {
-                        delay = cur - now + 400;       // 正在播：播完再收
-                    } else if (cur > 0) {
-                        delay = 900;                   // 早就播完了：稍等就收
-                    } else if (now - asked < 6000) {
-                        // 播报还没起（mp3 还在路上）：250ms 后再看一次，最多等 6 秒
-                        ui.postDelayed(this, 250);
+                        delay = cur - now + SPEECH_TAIL_MS;
+                    } else if (cur <= 0 && elapsed < 5000) {
+                        ui.postDelayed(this, 250);        // 还没起播，等一等
                         return;
                     } else {
-                        delay = 1200;                  // 一直没播（TTS 失败）：别一直挂着
+                        delay = SPEECH_TAIL_MS;
                     }
-                    if (delay > maxMs) delay = maxMs;
-                    if (delay < 800) delay = 800;
+                    // 统一时长：至少挂满 minTotalMs（短回复不会一闪就没，长播报不被截断）
+                    long byTotal = minTotalMs - elapsed;
+                    if (byTotal > delay) delay = byTotal;
                     scheduleHide(delay, myRound);
                 } catch (Exception ignored) {
                 }
@@ -201,20 +222,20 @@ final class Overlay {
         });
     }
 
+    /** 播报结束后留的尾巴（与 VoiceService.SPEECH_GRACE_MS 一致）。 */
+    private static final long SPEECH_TAIL_MS = 1200;
+    /** 卡片统一存活时长（与 VoiceService.WAKE_WINDOW_MS 一致）。 */
+    private static final long SPEECH_TOTAL_MS = 5500;
+
     /**
      * 「本轮已结束」：立刻收卡片（并通知 VoiceService 清掉免唤醒窗口）。
-     *
-     * 与 hideNow 完全一致；保留单独的名字，让「唤醒超时」这类调用点读起来更清楚。
      */
     static void endRound() {
         hideNow();
     }
 
     /**
-     * 收起卡片 = 本轮对话结束（这是用户定死的规则：
-     * 「弹窗关闭后必须重新唤醒才进下一轮」）。
-     *
-     * 会通知 VoiceService 清窗口（onClosed 里还有一道「刚唤醒保护」）。
+     * 收起卡片 = 本轮对话结束（用户定死的规则：弹窗关闭后必须重新唤醒才进下一轮）。
      */
     static void hideNow() {
         ui.post(new Runnable() {
@@ -223,11 +244,12 @@ final class Overlay {
                 try {
                     boolean wasVisible = card != null && card.getVisibility() == View.VISIBLE;
                     thinking = false;
-                    holding = false;
+                    waitingSpeech = false;
                     round++;
                     cancelHideChain();
                     ui.removeCallbacks(dotTask);
                     ui.removeCallbacks(typeTask);
+                    ui.removeCallbacks(revealTask);
                     speechUntil = 0;
                     if (card != null) card.setVisibility(View.GONE);
                     if (wasVisible) {
@@ -238,15 +260,6 @@ final class Overlay {
                 }
             }
         });
-    }
-
-    /** 按字数估播报时长（中文约 5 字/秒），再加 2.4 秒余量，最短 4.2 秒。 */
-    private static long estMs(String main) {
-        int n = main == null ? 0 : main.length();
-        long ms = 2600 + n * 240L;
-        if (ms < 4200) ms = 4200;
-        if (ms > 12000) ms = 12000;
-        return ms;
     }
 
     /** 卡片当前是否可见 = 本轮对话是否还活着。 */
@@ -260,7 +273,6 @@ final class Overlay {
 
     /**
      * 唤醒即弹：主文案「我在」+ 跳动省略号，表示正在听 / 正在办。
-     * 不等云端结果，先把「听到了」这件事告诉老人。
      */
     static void wake(Context ctx) {
         render(ctx, "我在", "正在听", true, 30000, false);
@@ -268,14 +280,17 @@ final class Overlay {
 
     /**
      * 处理中只更新副文案（例如「正在理解…」），主文案保持「我在」不动。
-     * 之前这里传「好的」，会让弹层从「我在」跳成「好的」，看着像闪了一下。
      */
     static void thinking(Context ctx, final String sub) {
         render(ctx, null, sub, true, 30000, false);
     }
 
+    /**
+     * @param waitSpeech true = 主文案先不显示，等语音起播（startSpeech）再逐字浮现
+     */
     private static void render(final Context ctx, final String main, final String sub,
-                               final boolean pending, final long autoHideMs, final boolean hold) {
+                               final boolean pending, final long autoHideMs,
+                               final boolean waitSpeech) {
         if (!canDraw(ctx)) return;
         final Context app = ctx.getApplicationContext();
         ui.post(new Runnable() {
@@ -285,28 +300,50 @@ final class Overlay {
                     build(app);
                     if (mainText == null) return;
 
-                    // 新的一轮：轮次 +1，上一轮的延时收起自动作废
-                    round++;
+                    round++;                   // 新的一轮：上一轮的延时收起自动作废
                     speechUntil = 0;           // 新一轮的播报还没开始
-                    holding = hold;
                     boolean hasSub = sub != null && !sub.isEmpty();
                     subText.setText(hasSub ? sub : "");
                     subText.setVisibility(hasSub ? View.VISIBLE : View.GONE);
 
-                    thinking = pending;
                     ui.removeCallbacks(dotTask);
                     ui.removeCallbacks(typeTask);
 
                     if (pending) {
                         // 处理中：main 为 null 时保留已有主文案（通常是「我在」）
+                        thinking = true;
+                        waitingSpeech = false;
                         fullText = "";
                         if (main != null) mainText.setText(main);
                         frame = 0;
                         dots.setText(FRAMES[0]);
                         dots.setVisibility(View.VISIBLE);
                         ui.postDelayed(dotTask, 280);
+                    } else if (waitSpeech) {
+                        // 结果已出但声音还没起：先显示省略号，等 startSpeech() 再出字
+                        String m = main == null ? "" : main;
+                        String cur = mainText.getText() == null ? "" : mainText.getText().toString();
+                        if (m.equals(cur) && !cur.isEmpty()) {
+                            // 文字和卡片上已经显示的一样（「我在」→「我在」）：
+                            // 不用清空重打一遍，否则会闪一下
+                            thinking = false;
+                            waitingSpeech = false;
+                            if (dots != null) dots.setVisibility(View.GONE);
+                        } else {
+                            thinking = true;
+                            waitingSpeech = true;
+                            waitMain = m;
+                            mainText.setText("");
+                            frame = 0;
+                            dots.setText(FRAMES[0]);
+                            dots.setVisibility(View.VISIBLE);
+                            ui.postDelayed(dotTask, 280);
+                            ui.removeCallbacks(revealTask);
+                            ui.postDelayed(revealTask, REVEAL_FALLBACK_MS);
+                        }
                     } else {
-                        // 出结果：逐字浮现
+                        thinking = false;
+                        waitingSpeech = false;
                         if (dots != null) dots.setVisibility(View.GONE);
                         startType(main == null ? "" : main);
                     }
@@ -315,8 +352,8 @@ final class Overlay {
                         card.setVisibility(View.VISIBLE);
                         playIn();
                     }
-                    // 兜底收起：哪怕调用方忘了收，到点也会自己消失
-                    if (autoHideMs > 0) scheduleHide(autoHideMs);
+                    // 安全兜底：哪怕调用方忘了收，到点也会自己消失
+                    if (autoHideMs > 0) scheduleHide(autoHideMs, round);
                     else cancelHideChain();
                 } catch (Exception ignored) {
                     // 权限被撤、系统限制等情况静默失败
