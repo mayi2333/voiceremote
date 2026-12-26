@@ -240,7 +240,14 @@ LLM_SYS = (
     "  仅当 now_playing 为空且 last_watch 非空时用它。"
     "- 若 now_playing 和 last_watch 都为空，而用户说继续播放，返回 none。"
     "live_channel 的 target 给频道名(如 CCTV-1、湖北卫视)；search_vod 的 target 给片名或关键词；其余 target 为空。"
-    '示例: {"action":"play","target":""}'
+    # reply：自己写一句口语回复，像小度那样自然。不许套模板、不许报「好的收到」这种机器腔。
+    "再给一个 reply 字段：用老人听得懂的大白话，把「你理解到了什么、接下来干什么」说一句，"
+    "不超过 18 个字，不要标点符号堆砌，不要「正在为您」这类书面语。"
+    "举例：老人说「播放哆啦A梦」→ reply 可以是「放哆啦A梦，稍等啊」；"
+    "说「太吵了」→「声音关小点」；说「我不想看这个」→「那我换一个」；"
+    "说「这个打仗的电视剧」→「找个打仗的，看看这个行不行」。"
+    "action 为 none 时 reply 留空。"
+    '示例: {"action":"play","target":"","reply":"接着放"}'
 )
 _ACTIONS = {"play", "pause", "next", "prev", "volume_up", "volume_down", "mute", "open_live",
             "next_channel", "live_channel", "search_vod", "resume_last", "recommend",
@@ -381,12 +388,34 @@ def llm_intent(text, ctx=None):
         if not m:
             return None
         j = json.loads(m.group(0))
-        if j.get("action") not in _ACTIONS:
-            return None
-        return {"action": j["action"], "target": (j.get("target") or "").strip(), "conf": 0.75}
+        act = (j.get("action") or "").strip()
+        if act not in _ACTIONS:
+            # 模型偶尔直接回中文动作名（"播放"）：能映射就映射，别整句丢掉。
+            # 以前这里直接 return None，等于把模型结果全扔了 —— 用户反馈
+            # 「完全不能和原生小度比、像是用代码写死的」就是这个原因。
+            act = _ACTION_ALIAS.get(act, "")
+            if act not in _ACTIONS:
+                print("[llm] bad action %r" % (j.get("action"),), flush=True)
+                return None
+        reply = (j.get("reply") or "").strip()
+        # 回复语只做长度与字符收敛，不改写内容（改写会重新变成"机器腔"）
+        reply = re.sub(r"[「」\"“”]", "", reply)[:24]
+        return {"action": act, "target": (j.get("target") or "").strip(),
+                "reply": reply, "conf": 0.75}
     except Exception as e:  # noqa: BLE001
         print("[llm] err %r" % (e,), flush=True)
         return None
+
+
+# 模型偶尔输出中文动作名，映射回枚举
+_ACTION_ALIAS = {
+    "播放": "play", "暂停": "pause", "下一集": "next", "上一集": "prev",
+    "声音大": "volume_up", "声音小": "volume_down", "音量加大": "volume_up",
+    "音量减小": "volume_down", "静音": "mute", "关闭声音": "mute",
+    "看直播": "open_live", "换台": "next_channel", "搜索": "search_vod",
+    "找片": "search_vod", "点播": "search_vod", "推荐": "recommend",
+    "继续上次": "resume_last", "返回": "back", "主页": "home", "取消": "dismiss",
+}
 
 
 # ---------------------------------------------------------------- 多轮澄清
@@ -399,6 +428,16 @@ _pending = {}
 # 如果这里 25 秒就过期，老人在第 26~30 秒回答时上下文没了，只能被回「没听清」。
 PENDING_TTL = 90.0
 _ORD_NUM = {"一": 0, "1": 0, "二": 1, "2": 1, "两": 1, "三": 2, "3": 2}
+
+# 纯粹的语气/应答声，语义上什么也没说。它们绝不能：
+#   ① 当成"选了某一项"（"哦"曾被打到 0.55+，直接开播《白鹿原》）
+#   ② 当成片名去搜（"嗯"→"没找到嗯"）
+#   ③ 打断正在进行的澄清（老人只是应了一声，还没回答）
+_ACK_NOISE = {
+    "嗯", "嗯嗯", "嗯哼", "哦", "哦哦", "噢", "啊", "啊啊", "呀", "哎", "唉", "诶",
+    "吧", "呢", "哈", "嘿", "呃", "额", "嗷", "喔", "哦豁", "哎哟", "哎呀", "啧啧",
+    "嗯啊", "啊哦", "哦耶", "嘿哈", "嗯呢", "嗯哪", "哎哎", "啊啊啊",
+}
 # 只认“整句就是在挑第几个”，避免“看中央一台”里的“一”被当成选项序号
 _SHORT_ORD = re.compile(
     r"^(?:就|选|看|要|是|就要|就选|就要第|就看)?第?([一二三两123])(?:个|部|台|集|条)?(?:吧|呢|啊)?$")
@@ -457,6 +496,11 @@ def _pick_option(text, titles):
         return "none", -1
     t = clean_text(text)
     if not t:
+        return "none", -1
+    # 单字语气词（哦/啊/吧/嗯/哎/呀/呃/嗯哼…）永远不是"选择"。
+    # 之前它会被 sim() 打到 0.55 以上，于是「哦」被当成"选了农村"，
+    # 直接开始放《白鹿原》—— 老人根本没说要什么，这就是典型的"乱回复"。
+    if t in _ACK_NOISE:
         return "none", -1
     # 候选项是「类型」时，老人说的是"搞笑的/破案的/家长里短的"这类口语，
     # 拼音对不上"喜剧/谍战/家庭"，得先按别名归一再比。
@@ -711,6 +755,13 @@ def _intent(text, ctx=None, client=None, skip_wake=False):
         return {"action": "none", "target": "", "reply": rules.reply("asr_empty"),
                 "via": "empty", "conf": 0.0, "woke": True}
 
+    # 语气词/应答声（"嗯""哦""啊""吧"）：什么也没说。
+    #   不设 pending、不当片名、不进澄清选择 —— 直接闭嘴。
+    #   以前"哦"会命中「选类型」把《白鹿原》放出来，老人一脸懵。
+    if clean_text(raw) in _ACK_NOISE:
+        return {"action": "none", "target": "", "reply": "",
+                "via": "noise", "conf": 0.0, "woke": True}
+
     # 多轮澄清：上一轮刚问过“是哪一个”，这句话就是回答
     p = _pending_get(client)
     if p and raw:
@@ -778,6 +829,110 @@ def _intent(text, ctx=None, client=None, skip_wake=False):
                     "via": "clarify-ignore", "conf": 0.0, "woke": True}
 
     raw = rules.channel_alias(raw)
+
+    # ============================================================ 分流策略
+    # 改造前：规则一层层拦截（频道→推荐→指令→片名→…），大模型排在最后，
+    # 几乎永远轮不到。日志里 via=llm 是 0 条、via=rule 17 条、notfound 41 条、
+    # guide 55 条 —— 表现就是「听不懂就反问」「不理解上下文」「不如原生小度」。
+    #
+    # 改造后：
+    #   ① 快速通道（0 毫秒）：只走「确定性 100%」的两类 ——
+    #      a) 明确说了频道名（"CCTV-1"/"湖北卫视"），这是查表不是理解；
+    #      b) 整句就是短语表里的原词（"暂停"/"下一集"/"声音大点"），字符串完全相等。
+    #      这两类完全不需要理解力，走规则既快又准，还能断网兜底。
+    #   ② 其余全部交给大模型：片名、方言、含糊话、多轮指代、上下文判断。
+    #      模型 1.2~2.5 秒出结果，比"规则猜错再反问"快得多，也聪明得多。
+    #   ③ 模型不可用（没配 key / 全通道挂掉）时，才回落到原来的规则链路。
+    fast = _fast_lane(raw, ctx, client)
+    if fast is not None:
+        return fast
+
+    m = llm_intent(raw, ctx)
+    if m and m["action"] != "none":
+        return _from_llm(m, raw, ctx)
+
+    # 模型说 none（或不可用）：走规则兜底。下面这段是原来的规则链路，
+    # 保留它是为了「大模型挂了也能用」，不是主路径。
+    return _rule_fallback(raw, ctx, client)
+
+
+def _fast_lane(raw, ctx, client):
+    """0 毫秒的确定性通道：精确频道名 + 整句命中短语表。"""
+    # 频道名是查表，不是理解。但要先排除「看新闻」这类要靠模型的含糊说法。
+    ch = parse_channel(raw)
+    if ch and len(raw) <= 12:
+        return {"action": "live_channel", "target": ch,
+                "reply": "换到" + ch.replace("CCTV-", "中央").replace("卫视", ""),
+                "via": "fast-lane", "conf": 1.0}
+
+    # 整句完全等于短语表里的词（去掉标点后逐字相等），不存在理解歧义
+    t = clean_text(raw).strip("。！？，、.!?,")
+    for action, phrase in rules.command_phrases():
+        if t == phrase:
+            if action in ("next", "prev") and ctx is not None and ctx.get("state_known"):
+                np_ = ctx.get("now_playing") or {}
+                if not np_.get("title"):
+                    return {"action": "none", "target": "",
+                            "reply": rules.reply("nothing_playing"),
+                            "via": "fast-lane", "conf": 1.0}
+            return {"action": action, "target": "",
+                    "reply": _fast_reply(action), "via": "fast-lane", "conf": 1.0}
+    return None
+
+
+_FAST_REPLY = {
+    "pause": "停了", "play": "接着放", "next": "下一集", "prev": "上一集",
+    "volume_up": "声音大点", "volume_down": "声音小点", "mute": "静音了",
+    "open_live": "看直播", "next_channel": "换台", "prev_channel": "上一个台",
+    "home": "回主页", "back": "退出去", "dismiss": "好",
+}
+
+
+def _fast_reply(action):
+    return _FAST_REPLY.get(action) or rules.reply(action)
+
+
+def _from_llm(m, raw, ctx):
+    """把模型结果转成内部结构；片名/类型/频道做最后一遍校验与归一。"""
+    action = m["action"]
+    target = (m.get("target") or "").strip()
+    reply = (m.get("reply") or "").strip()
+
+    # 模型把类型描述塞进 search_vod（"打仗的电视剧"）：改成 recommend，别拿去搜片名
+    if action == "search_vod":
+        g0 = _genre_of(target + " " + raw)
+        if g0 and not re.search(r"第\s*\d+\s*集", raw):
+            action, target = "recommend", g0
+
+    # 频道名归一（模型可能回"中央一台"/"cctv1"）
+    if action == "live_channel":
+        ch = parse_channel(target or raw)
+        if ch:
+            target = ch
+        elif not target:
+            action = "open_live"
+
+    if not reply:
+        reply = rules.reply(action) if action not in ("search_vod", "recommend", "live_channel") else ""
+
+    out = {"action": action, "target": target, "ep": parse_episode(raw),
+           "reply": reply, "via": "llm", "conf": m.get("conf", 0.75), "woke": True}
+    if action == "recommend":
+        out["movie"] = bool(re.search(r"电影|片子|影片", raw))
+        out["genre"] = _genre_of(target or raw)
+        if not out["reply"]:
+            out["reply"] = "找个好看的"
+    if action == "search_vod" and not out["reply"]:
+        out["reply"] = "找" + target if target else ""
+    if action == "live_channel" and not out["reply"]:
+        out["reply"] = "换到" + target
+    if action == "resume_last" and not out["reply"]:
+        out["reply"] = "接着上次的看"
+    return out
+
+
+def _rule_fallback(raw, ctx, client):
+    """模型不可用时的规则兜底（保留原链路的核心分支，去掉会"猜错"的模糊匹配）。"""
 
     # 「推荐个电视剧」「随便放个电影」：老人不会挑片，由服务端选一部能播的
     rec = parse_recommend(raw)
@@ -855,12 +1010,17 @@ def _intent(text, ctx=None, client=None, skip_wake=False):
         if not (np0.get("title") and not np0.get("paused")):
             return _ask_genre(client, None, parse_episode(raw))
 
-    # 裸片名（没有「看/放/播」）优先于弱指令匹配：
-    # 「西游记」对「下一集」0.71、「亮剑」对「暂停」0.67 都是假命中；
-    # 真指令在短语表里是 1.00，不会被挤掉（best_conf>=0.85 的走下面）。
+    # 裸片名兜底：只在「整句看起来就是个片名」时搜，否则宁可反问。
+    # 原来这里只排除了几个词，方言口头语（"整一下子""那个玩意"）照样会被当片名，
+    # 于是天天回「没找到整一下子」（日志里 notfound 41 条多是这么来的）。
+    # 模型可用时这句根本走不到这里；这里是断网/模型挂掉时的保守兜底：
+    # 只接受 2~8 个汉字、且不含任何虚词/动词/方言口头语、且在片名库里出现过。
     if tgt and len(tgt) >= 2 and not wants and best_conf < 0.85 \
             and not looks_live(tgt) \
-            and not re.search(r"声音|大点|小点|停|继续|换|台|主页|桌面|退出|没事|算了", raw):
+            and re.fullmatch(r"[\u4e00-\u9fa5A-Za-z0-9·：:]{2,12}", tgt or "") \
+            and not re.search(r"声音|大点|小点|停|继续|换|台|主页|桌面|退出|没事|算了|"
+                              r"那个|这个|东西|玩意|什么|咋|怎么|啥|整|弄|搞|嗯|哦|啊|呀|吧|"
+                              r"看|放|播|搜|找|来|想|要|给|帮|我", raw):
         return {"action": "search_vod", "target": tgt, "ep": parse_episode(raw),
                 "reply": "找" + tgt, "via": "title", "conf": 0.65}
 
@@ -894,30 +1054,13 @@ def _intent(text, ctx=None, client=None, skip_wake=False):
     # 也会被模型误当成“继续上次看的”，所以要在模型之前拦下来。
     # 方言口头语（整/弄/搞/嗯/哦/啊/吧/玩意）不能进片名兜底，否则会被当成片名去搜
     if 2 <= len(raw) <= 8 and best_conf < 0.85 \
-            and not re.search(r"那个|这个|东西|玩意|什么|咋|怎么|啥|声音|大点|小点|停|继续|换|台|主页|桌面|退出|没事|算了|整|弄|搞|嗯|哦|啊|呀|吧", raw):
+            and re.fullmatch(r"[\u4e00-\u9fa5A-Za-z0-9·：:]{2,12}", raw or "") \
+            and not re.search(r"那个|这个|东西|玩意|什么|咋|怎么|啥|声音|大点|小点|停|继续|换|台|主页|桌面|退出|没事|算了|整|弄|搞|嗯|哦|啊|呀|吧|看|放|播|搜|找|来|想|要|给|帮|我", raw):
         return {"action": "search_vod", "target": raw, "ep": parse_episode(raw),
                 "reply": "找" + raw, "via": "title", "conf": 0.6}
 
-    r = llm_intent(raw, ctx)
-    if r and r["action"] != "none":
-        # 模型有时仍把类型词塞进 search_vod（"打仗的电视剧"），后处理纠正：
-        # target 其实是类型描述时改成 recommend，否则会拿它去搜片名然后「没找到」。
-        if r["action"] == "search_vod":
-            g0 = _genre_of((r.get("target") or "") + " " + raw)
-            if g0 and not re.search(r"第\s*\d+\s*集", raw):
-                r = {"action": "recommend", "target": g0, "conf": r.get("conf", 0.75)}
-        out = {"action": r["action"], "target": r["target"], "ep": parse_episode(raw),
-               "reply": rules.reply(r["action"]), "via": "llm", "conf": r["conf"]}
-        if r["action"] == "recommend":
-            # 模型给的是类型词（战争/农村/…），映射到推荐片池
-            g = _genre_of(r.get("target") or raw)
-            out["movie"] = bool(re.search(r"电影|片子|影片", raw))
-            out["genre"] = g
-            out["reply"] = "找个好看的"
-        return out
-
-    # 阈值从 0.5 提到 0.62：0.5 会把「嗯嗯啊啊那个」这类含糊话硬按成某个指令，
-    # 老人听到的结果就是「乱回复」。宁可落到下面去反问一句。
+    # 这里不再调大模型：_rule_fallback 就是「模型不可用」时的兜底，
+    # 再调一次只会白等超时。所以直接按规则置信度决定。
     if best and best_conf >= 0.62:
         return {"action": best, "target": "", "reply": rules.reply(best),
                 "via": "rule-low", "conf": round(best_conf, 2)}
@@ -1063,7 +1206,7 @@ VOD_APIS = [
 ]
 
 
-def _api_search(name, base, kw, timeout=2.2):
+def _api_search(name, base, kw, timeout=1.3):
     try:
         sep = "&" if "?" in base else "?"
         url = base + sep + "ac=videolist&wd=" + urllib.parse.quote(kw)
@@ -1111,7 +1254,7 @@ def search_vod_candidates(kw, limit=4):
     try:
         # 谁先回谁先算：拿到 0.93 以上的匹配就不再等最慢的那家，
         # 否则一个采集站卡住会把整句话拖到 6 秒。
-        for fut in as_completed(futs, timeout=3.0):
+        for fut in as_completed(futs, timeout=2.2):
             try:
                 items = fut.result()
             except Exception:  # noqa: BLE001
@@ -1301,7 +1444,9 @@ def resolve(r, client=None):
         ch = find_channel(r.get("target") or "")
         if ch:
             _live_state.update({"name": ch["name"], "ts": time.time()})
-            r.update({"url": ch["url"], "title": ch["name"], "reply": "换到" + ch["name"]})
+            keep = r.get("reply") or ""
+            r.update({"url": ch["url"], "title": ch["name"],
+                      "reply": keep or ("换到" + ch["name"])})
         else:
             want = r.get("target") or "这个台"
             r.update({"action": "none", "reply": "暂时看不了" + want})
@@ -1338,9 +1483,11 @@ def resolve(r, client=None):
         got = recommend_pick(bool(r.get("movie")), r.get("genre") or "", r.get("ep") or 0)
         if got:
             save_last_watch(got)
+            keep = r.get("reply") or ""
             r.update(_play_result(got))
-            r.update({"action": "search_vod", "resolved": True, "via": "recommend",
-                      "reply": "给你放" + got["title"]})
+            r.update({"action": "search_vod", "resolved": True,
+                      "via": r.get("via") or "recommend",
+                      "reply": keep or ("给你放" + got["title"])})
             return r
         r.update({"action": "none", "reply": rules.reply("recommend_none")})
         return r
@@ -1368,7 +1515,11 @@ def resolve(r, client=None):
         got = _materialize(cands[0]["item"], r.get("ep") or 0)
         if got:
             save_last_watch(got)
+            keep = r.get("reply") or ""
             r.update(_play_result(got))
+            # 模型自己写的话（"放哆啦A梦，稍等啊"）比模板"放XXX"自然得多，优先保留
+            if keep and r.get("via") == "llm":
+                r["reply"] = keep
             return r
     # 采集站都搜不到：直接告诉老人，别让模型再猜一次片名。
     # 那条路径要多花 3 秒、常常猜错，是我们最慢也最容易「乱回复」的一环。
