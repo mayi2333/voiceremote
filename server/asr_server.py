@@ -2182,7 +2182,7 @@ def _tts_local_wav(text, path):
 
 # ---------------------------------------------------------------- ZipVoice 通道（晓晓音色克隆，兜底）
 # ZipVoice-Distill int8（小米，Apache-2.0，约 180MB）+ vocos 24kHz 声码器。
-# 参考音是晓晓 +8% 的 1.45 秒原声（DATA_DIR/tts4/ref_short.wav），合成出来就是晓晓那个嗓音。
+# 参考音是晓晓 +8% 重新念的「您再说一遍呗」（1.15 秒，DATA_DIR/tts4/ref_short.wav），合成出来就是晓晓那个嗓音。
 # 代价是慢：2 核网关上一句约 4~5 秒（2 步）/ 6~8 秒（4 步）。
 # 所以它只做 edge-tts 的兜底：edge 正常时 1.3 秒出结果，根本走不到这里；
 # 只有 edge 超时/断网时才用。默认 4 步（用户选定的 A 档音质，网关实测 1.5~3.4 秒/句）；
@@ -2190,7 +2190,7 @@ def _tts_local_wav(text, path):
 ZV_DIR = os.environ.get("ZV_DIR", os.path.join(DATA_DIR, "tts4"))
 ZV_STEPS = int(os.environ.get("ZV_STEPS", "4"))
 ZV_SPEED = float(os.environ.get("ZV_SPEED", "1.0"))
-ZV_PROMPT = os.environ.get("ZV_PROMPT", "没找到蜡笔小新")
+ZV_PROMPT = os.environ.get("ZV_PROMPT", "您再说一遍呗")
 ZV_REF = os.environ.get("ZV_REF", os.path.join(ZV_DIR, "ref_short.wav"))
 _zv = {"obj": None, "tried": False, "ref": None, "sr": 0}
 _zv_lock = threading.Lock()
@@ -2399,7 +2399,7 @@ def tts_mp3(text, fallback=True):
 
     # ---- 通道 2：ZipVoice 兜底（缓存键带步数/语速）----
     zpath = os.path.join(TTS_DIR, hashlib.md5(
-        ("zv|%d|%.2f|%s" % (ZV_STEPS, ZV_SPEED, text)).encode("utf-8")).hexdigest() + ".wav")
+        ("zv|%d|%.2f|%s|%s" % (ZV_STEPS, ZV_SPEED, ZV_PROMPT, text)).encode("utf-8")).hexdigest() + ".wav")
     if os.path.isfile(zpath) and os.path.getsize(zpath) > 512:
         return zpath
 
