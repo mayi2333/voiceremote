@@ -2185,9 +2185,10 @@ def _tts_local_wav(text, path):
 # 参考音是晓晓 +8% 的 1.45 秒原声（DATA_DIR/tts4/ref_short.wav），合成出来就是晓晓那个嗓音。
 # 代价是慢：2 核网关上一句约 4~5 秒（2 步）/ 6~8 秒（4 步）。
 # 所以它只做 edge-tts 的兜底：edge 正常时 1.3 秒出结果，根本走不到这里；
-# 只有 edge 超时/断网时才用，且用 2 步（快一倍；兜底场景音质略降可接受）。
+# 只有 edge 超时/断网时才用。默认 4 步（用户选定的 A 档音质，网关实测 1.5~3.4 秒/句）；
+# 想更快可把 ZV_STEPS 调成 2（约 0.8~2 秒，音质略降）。
 ZV_DIR = os.environ.get("ZV_DIR", os.path.join(DATA_DIR, "tts4"))
-ZV_STEPS = int(os.environ.get("ZV_STEPS", "2"))
+ZV_STEPS = int(os.environ.get("ZV_STEPS", "4"))
 ZV_SPEED = float(os.environ.get("ZV_SPEED", "1.0"))
 ZV_PROMPT = os.environ.get("ZV_PROMPT", "没找到蜡笔小新")
 ZV_REF = os.environ.get("ZV_REF", os.path.join(ZV_DIR, "ref_short.wav"))
