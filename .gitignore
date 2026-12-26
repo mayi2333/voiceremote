@@ -8,6 +8,8 @@ dist/
 *.dex
 
 # 本地工具链（体积大，不进仓库）
+# tools/local/：研发用的模型与产物，全部只在 PC 上跑，不上传服务器
+tools/local/
 tools/jdk_tmp/
 tools/sdk/
 tools/sherpa/
