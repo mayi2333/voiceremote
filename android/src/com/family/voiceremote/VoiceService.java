@@ -77,6 +77,13 @@ public class VoiceService extends Service {
     private static final long ACK_WAIT_MS = 900;         // 唤醒后等这么久还没听到人声，就应「我在」
     /** 播报结束后额外留的 1.2 秒（统一时长的下限保护，别把正在说的话截断）。 */
     private static final long SPEECH_GRACE_MS = 1200;
+    /**
+     * 卡片收起口径（用户明确要求）：从「语音播报完毕」开始算，再留一小段尾巴。
+     * 以前是「卡片挂满 5.5 秒就收」—— 如果 TTS 合成慢（1~2 秒才出声），
+     * 话刚说到一半卡片就没了，老人感觉「字还没看完/话没说完就消失了」。
+     * 现在：播报真正结束的时刻 + SPEECH_TAIL_MS 才收；播报还没开始就继续等（最多等 6 秒）。
+     */
+    static final long SPEECH_TAIL_MS = 1200;
 
     public static volatile boolean RUNNING = false;
     public static volatile String STATUS = "未启动";
@@ -501,6 +508,25 @@ public class VoiceService extends Service {
                         b.put("name", Build.MANUFACTURER + " " + Build.MODEL);
                         b.put("android", Build.VERSION.RELEASE);
                         b.put("alive", alive());
+                        // 正在看的节目与进度：服务端据此存断点，下次说「继续»接着播。
+                        // 只上报「有标题 + 有进度」的状态，平时（没在播）不带这些字段。
+                        try {
+                            int fp = portCached();
+                            if (fp > 0) {
+                                String stRaw = tvState(fp);
+                                if (!stRaw.isEmpty()) {
+                                    JSONObject st = new JSONObject(java.net.URLDecoder.decode(stRaw, "UTF-8"));
+                                    long pos = st.optLong("position", -1);
+                                    String ttl = st.optString("title", "");
+                                    if (pos > 5000 && !ttl.isEmpty()) {
+                                        b.put("title", ttl);
+                                        b.put("position", pos);
+                                        b.put("duration", st.optLong("duration", 0));
+                                    }
+                                }
+                            }
+                        } catch (Throwable ignored2) {
+                        }
                         post(host, "/hb", b.toString().getBytes("UTF-8"), "application/json");
                     } catch (Throwable ignored) {
                     }
@@ -1490,6 +1516,14 @@ public class VoiceService extends Service {
                 quietUntil = System.currentTimeMillis() + Math.max(1400, ms + 450);
                 Overlay.noteSpeech(quietUntil);
             }
+            // 播完的那一刻告诉对话层：卡片从这时起才算「播报完毕」，再留尾巴才收起。
+            final MediaPlayer cur = mp;
+            mp.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
+                @Override
+                public void onCompletion(MediaPlayer m) {
+                    if (m == cur) Overlay.noteSpeechEnded();
+                }
+            });
             mp.start();
             Overlay.startSpeech();      // 字声同步：语音真的响了，文字才开始浮现
             return true;
@@ -1512,6 +1546,17 @@ public class VoiceService extends Service {
                 Overlay.noteSpeech(quietUntil);
             }
             tts.speak(s, TextToSpeech.QUEUE_FLUSH, null, "vr");
+            // 系统 TTS 播完也要告诉对话层（否则兜底路径卡片可能不等播完就收）
+            try {
+                tts.setOnUtteranceProgressListener(new android.speech.tts.UtteranceProgressListener() {
+                    @Override public void onStart(String id) { }
+                    @Override public void onDone(String id) {
+                        if ("vr".equals(id)) Overlay.noteSpeechEnded();
+                    }
+                    @Override public void onError(String id) { }
+                });
+            } catch (Throwable ignored) {
+            }
             Overlay.startSpeech();      // 兜底音色也保持字声同步
         } catch (Exception ignored) {
         }
