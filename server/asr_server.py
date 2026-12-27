@@ -669,6 +669,7 @@ def _play_result(got):
             "word": got["title"], "site": got["api"], "vod_id": got.get("vod_id", ""),
             "flag": got.get("flag", ""), "ep_label": got["ep_label"],
             "ep_index": got["ep_index"], "ep_total": got["ep_total"],
+            "position": got.get("position", -1),
             "direct": got["direct"], "reply": "放" + got["title"] + got["ep_label"]}
 
 
@@ -1473,7 +1474,8 @@ def resolve(r, client=None):
         if lw and lw.get("vod_id") and lw.get("site"):
             r.update({"action": "search_vod", "site": lw["site"], "vod_id": lw["vod_id"],
                       "title": lw.get("title", ""), "flag": lw.get("flag", ""),
-                      "ep_label": lw.get("ep_label", ""), "url": "", "position": -1,
+                      "ep_label": lw.get("ep_label", ""), "url": "",
+                      "position": lw.get("position", -1),
                       "ep_index": lw.get("ep_index", 1),
                       "reply": rules.reply("resume_last")})
         else:
@@ -1501,12 +1503,24 @@ def resolve(r, client=None):
     if not (r.get("target") or "").strip():
         r.update({"action": "none", "reply": rules.reply("notfound")})
         return r
-    # search_vod：先看是不是几部片子都像，像就先问一句再放
+    # search_vod：候选分咬得很近时也叫要选。但老人说的是一类（哆啦A梦这种系列，
+    # 有剧场版也有TV版）时反问「你说的是A，还是B？」对老人是负担，直接放最像的那部。
+    # 只有当两部片名互不包含、且老人说的词是它们在差的部位，才需要问一句。
+    # 实测「哆啦A梦」返回「哆啦A梦：新·大雄的海底鬼岩城」「哆啦A梦：大雄的宇宙小战争」
+    # 两部 score 都 0.86，--原来会反问，用户反馈「打开了搜索界面/弹卡片」。
     cands = search_vod_candidates(r.get("target"), limit=3)
     if cands and cands[0]["score"] >= 0.6:
         top = cands[0]["score"]
         near = [c for c in cands if c["score"] >= 0.6 and top - c["score"] <= 0.06][:2]
-        if len(near) >= 2 and top < 0.92:
+        ask = len(near) >= 2 and top < 0.92
+        if ask:
+            kw = clean_text(r.get("target") or "")
+            t0 = clean_text(near[0]["item"]["title"])
+            t1 = clean_text(near[1]["item"]["title"])
+            # 片名都以老人说的词开头（都是「哆啦A梦」的衍生）→ 不再追问，取第一部
+            if kw and (t0.startswith(kw) or t1.startswith(kw) or kw in t0 or kw in t1):
+                ask = False
+        if ask:
             titles = [c["item"]["title"] for c in near]
             _pending_set(client, near, "vod", r.get("ep") or 0)
             r.update({"action": "clarify", "options": titles,
@@ -1813,6 +1827,38 @@ def _icmp_alive(host, timeout=2.0):
         s.close()
 
 
+def _hb_note_progress(info):
+    """心跳里带了播放进度就记到 last_watch（断点续播用）。
+
+    只更新「同一个片名」的 position，避免刚换了片子时被旧进度污染。
+    """
+    try:
+        pos = info.get("position")
+        title = (info.get("title") or "").strip()
+        dur = info.get("duration")
+        if pos is None:
+            return
+        pos = int(pos)
+        if pos < 5000:
+            return
+        if dur is not None and int(dur) > 0 and pos >= int(dur) - 2000:
+            return
+        lw = last_watch()
+        if not lw or not lw.get("title"):
+            return
+        if title and title != lw.get("title"):
+            return
+        if lw.get("position") == pos:
+            return
+        lw["position"] = pos
+        lw["ts"] = int(time.time())
+        with open(LW_PATH, "w", encoding="utf-8") as f:
+            json.dump(lw, f, ensure_ascii=False)
+        _lw.update({"data": lw, "mtime": os.path.getmtime(LW_PATH)})
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _hb_put(cli, info, ip=None):
     if not cli:
         return
@@ -2009,6 +2055,10 @@ def build_ctx(state_obj=None, header=None):
     if lw and lw.get("title"):
         ctx["last_watch"] = {"title": lw.get("title"), "ep_label": lw.get("ep_label"),
                              "ago_min": max(0, int((time.time() - lw.get("ts", 0)) / 60))}
+        # 播放进度（毫秒）。APK 的 X-TV-State 里带 position，但那是「正在播的这一刻」；
+        # 老人关了电视过会儿再说「继续」时，用上次存档的 position 接着播。
+        if lw.get("position") and lw.get("position") > 0:
+            ctx["last_watch"]["position_ms"] = int(lw["position"])
     return ctx
 
 
@@ -2037,6 +2087,7 @@ def save_last_watch(got):
     data = {"site": got.get("api"), "vod_id": got.get("vod_id", ""),
             "title": got.get("title", ""), "flag": got.get("flag", ""),
             "ep_label": got.get("ep_label", ""), "ep_index": got.get("ep_index", 1),
+            "position": got.get("position", -1),
             "ts": int(time.time())}
     if not data["site"] or not data["vod_id"]:
         return
@@ -2054,7 +2105,7 @@ def cast_step(lw, cfg):
     return {"op": "cast", "config": cfg, "site": lw.get("site", ""),
             "vod_id": lw.get("vod_id", ""), "title": lw.get("title", ""),
             "flag": lw.get("flag", ""), "ep_label": lw.get("ep_label", ""),
-            "position": -1}
+            "position": lw.get("position", -1)}
 
 
 def _listen_ms(r):
@@ -2083,6 +2134,8 @@ def _listen_ms(r):
 
 def steps(r):
     """给 APK 的步骤；歧义已在 intent 阶段由模型结合状态判定。"""
+    if not r.get("config_url"):
+        r["config_url"] = "http://127.0.0.1:%d/tvbox.json" % PORT
     return rules.steps_for(r)
 
 
@@ -2891,6 +2944,7 @@ class H(BaseHTTPRequestHandler):
             cli = self._client_id()
             _hb_put(cli, j, ip=self.client_address[0] if self.client_address else None)
             alert_clear("client-" + cli)   # 回来了：清冷却，下次真掉线能立刻通知
+            _hb_note_progress(j)
             return self._send({"ok": True, "ts": int(time.time())})
         if u.path == "/intent":
             try:
