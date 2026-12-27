@@ -52,6 +52,10 @@ final class Overlay {
     private static boolean thinking = false;
     /** 播报预计结束时刻（由 VoiceService 在真正起播时写入）。 */
     private static volatile long speechUntil = 0;
+    /** 播报真正结束的时刻（MediaPlayer.onCompletion 时写入；0=还没结束）。 */
+    private static volatile long speechEndedAt = 0;
+    /** 播报结束之后多久收卡片。用户要求「从语音播报完毕开始算」，留一点尾巴让字看完。 */
+    private static final long SPEECH_AFTER_MS = 1400;
     /** 当前排着的「收起链」只允许有一条：每次 render / 重新排收起，先 cancel 旧的再挂新的。 */
     private static Runnable hideChain;
     /** 轮次编号：每弹一张新卡片 / 收一次卡片 +1；延时收起必须绑定轮次，防误收新一轮。 */
@@ -131,6 +135,12 @@ final class Overlay {
     /** 播报真正起播时由 VoiceService 告知预计结束时刻。 */
     static void noteSpeech(long until) {
         speechUntil = until;
+        speechEndedAt = 0;
+    }
+
+    /** MediaPlayer 真正播完时由 VoiceService 调用。 */
+    static void noteSpeechEnded() {
+        speechEndedAt = System.currentTimeMillis();
     }
 
     /**
@@ -189,37 +199,60 @@ final class Overlay {
      *                   「我在 / 反问 / 没找到 / 执行结果」全都同一个时间消失。
      */
     static void closeAfterSpeech(final long minTotalMs) {
-        final long asked = System.currentTimeMillis();
         ui.post(new Runnable() {
             /** 首次在 UI 线程执行时才绑定轮次：调用方多在非 UI 线程，
              *  那时 show() 的 render 还没跑，此刻的 round 是上一轮的。 */
             private int myRound = -1;
+            /** 调用时刻：用来给「播报迟迟不起（TTS 失败）」兜底，不参与正常计时。 */
+            private long asked = -1;
+            /** 卡片已经挂着的总时长：只在完全没播报时用于保底显示。 */
+            private int polls = 0;
 
             @Override
             public void run() {
                 try {
-                    if (myRound < 0) myRound = round;
+                    if (myRound < 0) {
+                        myRound = round;
+                        asked = System.currentTimeMillis();
+                    }
                     if (myRound != round) return;        // 已经换了一轮，作废
                     long now = System.currentTimeMillis();
-                    long elapsed = now - asked;
-                    long cur = speechUntil;
-                    long delay;
-                    if (cur > now) {
-                        delay = cur - now + SPEECH_TAIL_MS;
-                    } else if (cur <= 0 && elapsed < 5000) {
-                        ui.postDelayed(this, 250);        // 还没起播，等一等
+                    // ① 播报已真正结束：从现在起再留 SPEECH_AFTER_MS 收卡片。
+                    if (speechEndedAt > 0) {
+                        long left = speechEndedAt + SPEECH_AFTER_MS - now;
+                        if (left <= 0) { hideNow(); return; }
+                        ui.postDelayed(this, Math.min(left, 200));
                         return;
-                    } else {
-                        delay = SPEECH_TAIL_MS;
                     }
-                    // 统一时长：至少挂满 minTotalMs（短回复不会一闪就没，长播报不被截断）
-                    long byTotal = minTotalMs - elapsed;
-                    if (byTotal > delay) delay = byTotal;
-                    scheduleHide(delay, myRound);
+                    // ② 播报进行中：等到预计结束时刻（MediaPlayer 播完会写 speechEndedAt；
+                    //    万一 onCompletion 没回调，用 speechUntil 兜底）。
+                    if (speechUntil > now) {
+                        ui.postDelayed(this, Math.min(speechUntil - now + 50, 250));
+                        return;
+                    }
+                    // ③ 预计该播完了但几个小时没回调（异常）：再等 2 秒就收
+                    if (speechUntil > 0 && now >= speechUntil + 2000) {
+                        hideNow();
+                        return;
+                    }
+                    // ④ 还没起播（TTS 合成中）：等；最多等 8 秒，然后直接收（否则卡片挂死）
+                    polls++;
+                    if (pollShown(now, asked, polls)) {
+                        hideNow();
+                        return;
+                    }
+                    ui.postDelayed(this, 200);
                 } catch (Exception ignored) {
                 }
             }
         });
+    }
+
+    /** 完全没播报（TTS 一直失败）时的保底：卡片挂着不超过 8 秒。 */
+    private static final long NO_SPEECH_MAX_MS = 8000;
+
+    private static boolean pollShown(long now, long asked, int polls) {
+        return now - asked > NO_SPEECH_MAX_MS && speechUntil <= 0;
     }
 
     /** 播报结束后留的尾巴（与 VoiceService.SPEECH_GRACE_MS 一致）。 */
@@ -251,6 +284,7 @@ final class Overlay {
                     ui.removeCallbacks(typeTask);
                     ui.removeCallbacks(revealTask);
                     speechUntil = 0;
+                    speechEndedAt = 0;
                     if (card != null) card.setVisibility(View.GONE);
                     if (wasVisible) {
                         Runnable cb = onClosed;
