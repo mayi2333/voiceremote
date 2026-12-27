@@ -100,6 +100,11 @@ DEFAULTS = {
     # 唤醒后这段时间内不用再喊（毫秒）
     "wake_window_ms": 9000,
 
+    # cast 之后再按一下确定键（兜底「装了没打补丁的旧影视包」）。
+    # 打了补丁的新包自己会起播，这一下多出来的键落在详情页/搜索框里反而是干扰：
+    # 用户反馈「有一轮对话打开了一个搜索界面」—— 就是这一下 ok 键落在搜索框上的结果。
+    "cast_confirm_key": False,
+
     # ------------------------------------------------------------ 播报语
     "replies": {
         "play": "好的", "pause": "暂停了", "next": "下一集", "prev": "上一集",
@@ -389,7 +394,7 @@ def steps_for(r):
             "position": r.get("position", -1),
             "wait": 2600 if cfg.get("vod_fullscreen", True) else 0,
         }]
-        if cfg.get("vod_fullscreen", True):
+        if cfg.get("vod_fullscreen", True) and cfg.get("cast_confirm_key", False):
             steps.append({"op": "key", "key": "ok"})
         return steps
     if a == "search_vod" and r.get("url"):
