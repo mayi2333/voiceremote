@@ -2190,6 +2190,7 @@ def _tts_local_wav(text, path):
 ZV_DIR = os.environ.get("ZV_DIR", os.path.join(DATA_DIR, "tts4"))
 ZV_STEPS = int(os.environ.get("ZV_STEPS", "4"))
 ZV_SPEED = float(os.environ.get("ZV_SPEED", "1.0"))
+ZV_PAUSE = float(os.environ.get("ZV_PAUSE", "0.18"))  # 逗号/句末处插入的静音秒数
 ZV_PROMPT = os.environ.get("ZV_PROMPT", "您再说一遍呗")
 ZV_REF = os.environ.get("ZV_REF", os.path.join(ZV_DIR, "ref_short.wav"))
 _zv = {"obj": None, "tried": False, "ref": None, "sr": 0}
@@ -2246,32 +2247,79 @@ def _zv_engine():
         return None
 
 
-def _zv_wav(text, path):
-    """ZipVoice 合成到 wav（晓晓音色）；成功返回 True。"""
+_ZV_PUNCT = "，。！？；：、,.!?;:"
+
+
+def _zv_split(text):
+    """按标点切成短句（标点只用于切分/分段停顿，念的时候去掉）。"""
+    import re
+
+    parts = re.split(r"(?<=[，。！？；：,.!?;:])", text)
+    out = []
+    for p in parts:
+        p = p.strip().strip(_ZV_PUNCT)
+        if p:
+            out.append(p)
+    return out or [text.strip(_ZV_PUNCT) or text]
+
+
+def _zv_synth(text):
+    """ZipVoice 合成一句话 → (sr, numpy float32 一维数组)。
+
+    这个模型（Distill 版）文本前端不读标点：整句合成时逗号处只有 40~70ms 缝隙。
+    所以按标点切开、逐段合成、段间插入 ZV_PAUSE 秒静音，首尾再做 12ms 淡入淡出。
+    """
+    import numpy as np
+
     eng = _zv_engine()
-    if eng is None:
+    parts = _zv_split(text)
+    segs = []
+    sr = 0
+    with _zv_lock:
+        for p in parts:
+            audio = eng.generate(p, ZV_PROMPT, _zv["ref"], _zv["sr"],
+                                 speed=ZV_SPEED, num_steps=ZV_STEPS)
+            a = np.asarray(audio.samples, dtype=np.float32)
+            if a.size == 0:
+                continue
+            sr = audio.sample_rate
+            segs.append(a)
+    if not segs or sr <= 0:
+        return 0, np.zeros(0, dtype=np.float32)
+    gap = np.zeros(int(sr * ZV_PAUSE), dtype=np.float32) if ZV_PAUSE > 0 else None
+    chunks = []
+    for i, a in enumerate(segs):
+        if i and gap is not None:
+            chunks.append(gap)
+        chunks.append(a)
+    d = np.concatenate(chunks) if len(chunks) > 1 else chunks[0].copy()
+    f = int(sr * 0.012)
+    if d.size > 2 * f:
+        ramp = np.linspace(0.0, 1.0, f, dtype=np.float32)
+        d[:f] *= ramp
+        d[-f:] *= ramp[::-1]
+    return sr, d
+
+
+def _zv_wav(text, path):
+    """ZipVoice 合成到 wav（晓晓音色，按标点分句加停顿）；成功返回 True。"""
+    if _zv_engine() is None:
         return False
     try:
         import wave
 
-        with _zv_lock:
-            audio = eng.generate(text, ZV_PROMPT, _zv["ref"], _zv["sr"],
-                                 speed=ZV_SPEED, num_steps=ZV_STEPS)
-            n = len(audio.samples)
-            sr = audio.sample_rate
-            if n <= 0 or sr <= 0:
-                return False
-            with wave.open(path + ".part", "wb") as w:
-                w.setnchannels(1)
-                w.setsampwidth(2)
-                w.setframerate(sr)
-                buf = bytearray(n * 2)
-                for i, v in enumerate(audio.samples):
-                    s = int(max(-1.0, min(1.0, float(v))) * 32767)
-                    buf[i * 2] = s & 0xFF
-                    buf[i * 2 + 1] = (s >> 8) & 0xFF
-                w.writeframes(bytes(buf))
-            os.replace(path + ".part", path)
+        import numpy as np
+
+        sr, d = _zv_synth(text)
+        if d.size == 0 or sr <= 0:
+            return False
+        pcm = (np.clip(d, -1.0, 1.0) * 32767).astype("<i2")
+        with wave.open(path + ".part", "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(sr)
+            w.writeframes(pcm.tobytes())
+        os.replace(path + ".part", path)
         return True
     except Exception as e:  # noqa: BLE001
         print("[tts] zipvoice synth err %r" % (e,), flush=True)
