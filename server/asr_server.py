@@ -251,7 +251,7 @@ LLM_SYS = (
 )
 _ACTIONS = {"play", "pause", "next", "prev", "volume_up", "volume_down", "mute", "open_live",
             "next_channel", "live_channel", "search_vod", "resume_last", "recommend",
-            "back", "home", "none"}
+            "dismiss", "back", "home", "none"}
 
 # 这些动作天生有歧义（取决于电视当前状态），必须交给模型结合上下文判断
 AMBIGUOUS = {"play"}
